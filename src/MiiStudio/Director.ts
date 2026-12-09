@@ -222,10 +222,14 @@ export function parseScript(text: string): DirectorProject {
                 out.shot = 'close';
             else if (n.startsWith('reaction '))
                 out.reaction = resolveEmotion(token.replace(/^\s*r[ée]action\s*/i, '')) ?? undefined;
+            else if (resolveEmotion(token) !== null && out.emotion === undefined && resolvePose(token) === null)
+                out.emotion = resolveEmotion(token)!;
             else if (resolvePose(token) !== null && out.pose === undefined)
                 out.pose = resolvePose(token)!;
             else if (resolveEmotion(token) !== null && out.emotion === undefined)
                 out.emotion = resolveEmotion(token)!;
+            else if (resolvePose(token) !== null || resolveEmotion(token) !== null)
+                continue; // A second pose or emotion: the first one wins.
             else
                 throw new Error(`« ${token} » n'est ni une émotion ni une pose connue (ligne « ${line} »).`);
         }
@@ -315,36 +319,72 @@ export function mouthTrack(env: Float32Array): Uint8Array {
     return out;
 }
 
-// Splits one recording into `count` speech segments at its longest silences.
-export function splitOnSilences(buf: AudioBuffer, count: number): { start: number, end: number }[] {
+// Splits one recording into one segment per line. Each line's share of the speech follows its
+// text length; the cut goes into the nearest pause, even a very short one, so a tight ElevenLabs
+// take or a cut-down "derush" works as well as one with blanks between the lines.
+export function splitOnSilences(buf: AudioBuffer, weights: number[]): { start: number, end: number }[] {
     const env = envelope(buf);
-    const threshold = Math.max(percentile(env, 0.9) * 0.08, 1e-4);
-    const silences: { start: number, end: number }[] = [];
-    let runStart = -1;
-    for (let i = 0; i <= env.length; i++) {
-        const silent = i < env.length && env[i] < threshold;
-        if (silent && runStart < 0)
-            runStart = i;
-        else if (!silent && runStart >= 0) {
-            if (runStart > 0 && i < env.length && (i - runStart) * HOP >= 0.12)
-                silences.push({ start: runStart * HOP, end: i * HOP });
-            runStart = -1;
-        }
-    }
-    if (silences.length < count - 1)
-        throw new Error(`L'audio n'a que ${silences.length + 1} morceaux séparés par des silences, pour ${count} répliques. Mets un petit blanc entre chaque réplique, ou donne un fichier par réplique.`);
-    const cuts = silences.sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, count - 1).sort((a, b) => a.start - b.start);
+    const peak = percentile(env, 0.9);
+    const threshold = Math.max(peak * 0.08, 1e-4);
     let first = 0;
     while (first < env.length && env[first] < threshold) first++;
     let last = env.length - 1;
-    while (last > 0 && env[last] < threshold) last--;
-    const out: { start: number, end: number }[] = [];
-    let s = first * HOP;
-    for (const c of cuts) {
-        out.push({ start: s, end: c.start });
-        s = c.end;
+    while (last > first && env[last] < threshold) last--;
+    const speechStart = first * HOP, speechEnd = (last + 1) * HOP;
+
+    // Pauses: quiet runs of at least 3 hops (50 ms); their middle is where to cut.
+    const quiet = peak * 0.15;
+    const pauses: { at: number, length: number }[] = [];
+    let runStart = -1;
+    for (let i = first; i <= last + 1; i++) {
+        const silent = i <= last && env[i] < quiet;
+        if (silent && runStart < 0)
+            runStart = i;
+        else if (!silent && runStart >= 0) {
+            if (i - runStart >= 3)
+                pauses.push({ at: (runStart + i) / 2 * HOP, length: (i - runStart) * HOP });
+            runStart = -1;
+        }
     }
-    out.push({ start: s, end: (last + 1) * HOP });
+
+    // Choose the cuts among the pauses so every line lasts about what its text length predicts,
+    // with a bonus for longer pauses (sentence ends). Dynamic programming over (line, pause).
+    const total = weights.reduce((x, y) => x + y, 0) || 1;
+    const expected = weights.map((w) => (speechEnd - speechStart) * w / total);
+    const points = [{ at: speechStart, length: 0 }, ...pauses, { at: speechEnd, length: 0 }];
+    const K = weights.length, P = points.length;
+    const segCost = (k: number, i: number, j: number) => {
+        const d = points[j].at - points[i].at, e = expected[k];
+        return ((d - e) / Math.max(e, 0.6)) ** 2;
+    };
+    const cost: number[][] = [...Array(K + 1)].map(() => new Array(P).fill(Infinity));
+    const from: number[][] = [...Array(K + 1)].map(() => new Array(P).fill(-1));
+    cost[0][0] = 0;
+    for (let k = 1; k <= K; k++)
+        for (let j = 1; j < P; j++) {
+            if ((k === K) !== (j === P - 1))
+                continue;
+            const bonus = j < P - 1 ? points[j].length * 4 : 0;
+            for (let i = 0; i < j; i++) {
+                if (cost[k - 1][i] === Infinity)
+                    continue;
+                const c = cost[k - 1][i] + segCost(k - 1, i, j) - bonus;
+                if (c < cost[k][j]) { cost[k][j] = c; from[k][j] = i; }
+            }
+        }
+    if (cost[K][P - 1] === Infinity) {
+        // Fewer pauses than lines: share the speech by text length.
+        const out: { start: number, end: number }[] = [];
+        let t = speechStart;
+        for (const e of expected) { out.push({ start: t, end: t + e }); t += e; }
+        return out;
+    }
+    const cuts: number[] = [];
+    for (let k = K, j = P - 1; k > 0; j = from[k][j], k--)
+        cuts.unshift(j);
+    const out: { start: number, end: number }[] = [];
+    let prev = 0;
+    for (const j of cuts) { out.push({ start: points[prev].at, end: points[j].at }); prev = j; }
     return out;
 }
 
@@ -536,7 +576,8 @@ export class Director {
 
     // Times every line from its recording and builds the full sound track.
     private async buildTimeline(project: DirectorProject, audioFiles: Map<string, Blob>): Promise<{ audio: AudioBuffer, duration: number, envelopes: Uint8Array[] }> {
-        const lead = project.lead ?? 0.4, gap = project.gap ?? 0.25, tail = project.tail ?? 0.9;
+        const lead = project.lead ?? 0.4, tail = project.tail ?? 0.9;
+        let gap = project.gap ?? 0.25;
         const lines = project.lines;
         const names = [...audioFiles.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
         const pieces: { buf: AudioBuffer, from: number, to: number }[] = [];
@@ -544,9 +585,11 @@ export class Director {
         const single = project.audio ?? (names.length === 1 && lines.every((l) => l.audio === undefined) ? names[0] : undefined);
         if (single !== undefined && lines.every((l) => l.audio === undefined)) {
             const buf = await this.decodeAudio(audioFiles, single);
-            const segments = splitOnSilences(buf, lines.length);
+            const segments = splitOnSilences(buf, lines.map((l) => Math.max(l.text.length, 4)));
+            // Played back to back, the pieces give the recording as it was.
             for (const seg of segments)
-                pieces.push({ buf, from: Math.max(0, seg.start - 0.03), to: Math.min(buf.duration, seg.end + 0.05) });
+                pieces.push({ buf, from: seg.start, to: seg.end });
+            gap = project.gap ?? 0;
         } else {
             if (lines.some((l) => l.audio === undefined) && names.length < lines.length)
                 throw new Error(`Il y a ${lines.length} répliques mais ${names.length} fichiers audio. Donne un fichier par réplique (dans l'ordre de leur nom), ou un seul fichier pour tout.`);
