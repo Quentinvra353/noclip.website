@@ -97,7 +97,7 @@ export const EXPRESSIONS: { id: string, num: number, name: string }[] = [
 ];
 
 // What each Miitomo body clip looks like, so poses can be picked without trying them all.
-const MIITOMO_POSE_NAMES: Record<string, string> = {
+export const MIITOMO_POSE_NAMES: Record<string, string> = {
     'Wait': 'Attente (debout)',
     'Finish': 'Salut de la main',
     'Pose.01': 'Debout, bras le long du corps',
