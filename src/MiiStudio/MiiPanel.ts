@@ -6,6 +6,7 @@ import { FAVORITE_COLOR_NAMES, MiiGender, parseMiiData } from './MiiData.js';
 import { deleteModel, saveModel } from './MiiStore.js';
 import { studioVideoSettings, VideoRecorder } from '../Studio.js';
 import { Director } from './Director.js';
+import { ProjectFolder } from './ProjectFolder.js';
 import { ALT_RENDERER_URL, animationDisplayName, animationSortKey, BodyModel, DEFAULT_LIGHT, DEFAULT_RENDERER_URL, EXPRESSIONS, IMAGE_FACE_PREFIX, LightSettings, MiiActor, MiiActorState, MiiLayer } from './MiiLayer.js';
 
 const MII_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="20" fill="white"><circle cx="12" cy="7" r="5"/><path d="M4 23c0-5 3.6-8.5 8-8.5s8 3.5 8 8.5z"/></svg>`;
@@ -1217,7 +1218,36 @@ export class MiiPanel extends Panel {
         sceneChanged: () => { this.changed(); this.rebuild(); },
         setMessage: (m) => this.setMessage(m),
         supersample: () => this.settings.video.supersample,
+        importMii: (name, glb, emotions) => this.importMii(name, glb, emotions),
     });
+
+    // Library entry for a Mii from its files, replacing the model of one with the same name.
+    private async importMii(name: string, glb: File | null, emotions: File | null): Promise<void> {
+        let entry = this.library.find((e) => e.name === name && !e.object);
+        if (glb !== null && (entry === undefined || entry.model === undefined)) {
+            await this.addModelToLibrary(name, glb);
+            entry = this.library.find((e) => e.name === name && !e.object);
+        }
+        if (entry === undefined || entry.model === undefined)
+            throw new Error(`Pas de modèle 3D (.glb) pour « ${name} ».`);
+        if (emotions === null)
+            return;
+        // The emotion import works on a placed Mii: place one for the time of the import.
+        const before = new Set(this.layer!.actors);
+        await this.placeFromLibrary(entry);
+        const actor = this.layer!.actors.find((a) => !before.has(a));
+        if (actor === undefined)
+            throw new Error(`Impossible de placer « ${name} » pour importer ses émotions.`);
+        try {
+            await this.importEmotions(actor, emotions);
+        } finally {
+            this.layer!.removeActor(actor);
+            if (this.selected === actor)
+                this.selected = null;
+            this.changed();
+            this.rebuild();
+        }
+    }
     private directorScript = el('textarea', { placeholder: '# titre: Le kart volé\n# map: auto\n# ambiance: course, soleil\nPAUL (colère, montre du doigt): Qui a pris mon kart ?!\nLUC (innocent): Pas moi… je crois.' });
     private directorAudio = el('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg', multiple: true });
     private directorSpotTags = el('input', { type: 'text', placeholder: 'mots-clés : plage, soleil, course…' });
@@ -1250,6 +1280,20 @@ export class MiiPanel extends Panel {
         this.directorScript.style.height = '110px';
         out.push(this.directorScript);
         out.push(row('Voix', this.directorAudio));
+        const folder = d.folder;
+        if (ProjectFolder.supported())
+            out.push(row('Dossier', el('div', { className: 'MiiStudioInline' }, [
+                el('span', { textContent: folder.state === 'ready' ? `✔ ${folder.name}` : folder.state === 'ask' ? `${folder.name} (à réautoriser)` : 'aucun' }),
+                button(folder.state === 'ask' ? '📁 Réautoriser' : folder.state === 'ready' ? '📁 Changer' : '📁 Relier un dossier', async () => {
+                    try {
+                        await (folder.state === 'ask' ? folder.reauthorize() : folder.link());
+                        this.setMessage(`Dossier relié : ${folder.name}. Choisis « Autoriser à chaque visite » si Chrome le propose, pour ne plus avoir à le refaire.`);
+                    } catch (e) {
+                        this.setMessage(`Dossier non relié (${e instanceof Error ? e.message : e}).`);
+                    }
+                    this.rebuild();
+                }, 'Le réalisateur pourra lire les Mii, scripts et voix de ce dossier et y enregistrer les vidéos, sans fenêtre à chaque fois.'),
+            ])));
         if (d.busy) {
             out.push(el('div', { className: 'MiiStudioInline' }, [button('■ Arrêter', () => d.stop())]));
         } else {
