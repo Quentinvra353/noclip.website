@@ -8,6 +8,7 @@ import { GlobalSaveManager } from '../SaveManager.js';
 import { VideoRecorder, RecordingCameraController } from '../Studio.js';
 import { EXPRESSIONS, MIITOMO_POSE_NAMES, MiiActor, MiiActorState, MiiLayer, MiiStep } from './MiiLayer.js';
 import { BUILTIN_SPOTS, MapSpot } from './MapCatalog.js';
+import { ProjectFolder } from './ProjectFolder.js';
 
 const SPOTS_KEY = 'MiiStudio_Spots';
 const SAMPLE_RATE = 48000;
@@ -68,7 +69,11 @@ export interface DirectorHost {
     sceneChanged(): void;
     setMessage(message: string): void;
     supersample(): number;
+    // Adds (or updates) a Mii in the library from its .glb and .miiemo files.
+    importMii(name: string, glb: File | null, emotions: File | null): Promise<void>;
 }
+
+const AUDIO_FILE = /\.(mp3|wav|m4a|ogg|aac|flac)$/i;
 
 interface Shot {
     start: number;
@@ -488,7 +493,57 @@ export class Director {
     private recorder: VideoRecorder | null = null;
     private previewing = false;
 
-    constructor(private host: DirectorHost) {}
+    public folder = new ProjectFolder();
+
+    constructor(private host: DirectorHost) {
+        this.folder.restore();
+    }
+
+    // A Mii folder of the linked folder (e.g. "02_PERSONNAGES/Blamiito0o"): its .glb and .miiemo go
+    // to the library, under the folder's name.
+    public async importMiiFromFolder(path: string): Promise<void> {
+        const files = await this.folder.list(path);
+        const glb = files.find((f) => f.kind === 'file' && /\.glb$/i.test(f.name));
+        const emo = files.find((f) => f.kind === 'file' && /\.(miiemo)$/i.test(f.name));
+        const name = path.split(/[\\/]/).filter((x) => x !== '').pop() ?? 'Mii';
+        await this.host.importMii(name, glb ? await this.folder.file(`${path}/${glb.name}`) : null, emo ? await this.folder.file(`${path}/${emo.name}`) : null);
+    }
+
+    // A short's folder of the linked folder (e.g. "05_SHORTS/EN/MON_SHORT"): reads its script
+    // (01_SCRIPT/*.txt, or a .txt next to it) and voice (02_VOIX, or "# audio:" in the script),
+    // makes the video and saves it in 03_RECS.
+    public async makeFromFolder(path: string): Promise<string> {
+        const f = this.folder;
+        const root = await f.list(path);
+        const has = (n: string) => root.some((e) => e.kind === 'directory' && e.name === n);
+        const txts = (has('01_SCRIPT') ? (await f.list(`${path}/01_SCRIPT`)).map((e) => ({ ...e, name: `01_SCRIPT/${e.name}` })) : root)
+            .filter((e) => e.kind === 'file' && /\.txt$/i.test(e.name));
+        let script: string | null = null;
+        for (const t of txts) {
+            const text = await (await f.file(`${path}/${t.name}`)).text();
+            if (/^\s*#|^[^\n:]+:/m.test(text) && (script === null || /script/i.test(t.name)))
+                script = text;
+        }
+        if (script === null)
+            throw new Error(`Pas de script (.txt) dans ${path}/01_SCRIPT.`);
+        const project = parseScript(script);
+        const audio = new Map<string, Blob>();
+        const voiceDir = has('02_VOIX') ? `${path}/02_VOIX` : path;
+        for (const e of await f.list(voiceDir))
+            if (e.kind === 'file' && AUDIO_FILE.test(e.name) && (project.audio === undefined || e.name === project.audio))
+                audio.set(e.name, await f.file(`${voiceDir}/${e.name}`));
+        if (audio.size === 0)
+            throw new Error(`Pas de voix dans ${voiceDir}${project.audio !== undefined ? ` (« ${project.audio} »)` : ''}.`);
+        if (audio.size > 1 && project.lines.length !== audio.size && project.audio === undefined)
+            throw new Error(`${audio.size} fichiers audio dans ${voiceDir} pour ${project.lines.length} répliques : garde-en un seul, ou un par réplique, ou indique « # audio: nom du fichier ».`);
+        const video = await this.make(project, audio, false);
+        if (video === null)
+            throw new Error('Tournage annulé.');
+        const out = `${path}/03_RECS/${video.filename}`;
+        await f.write(out, video.buffer);
+        this.host.setMessage(`Réalisateur : vidéo enregistrée dans ${f.name}/${out}.`);
+        return out;
+    }
 
     // Spots: the built-in catalogue plus the ones saved from the panel.
     public getSpots(): MapSpot[] {
