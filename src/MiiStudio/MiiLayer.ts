@@ -169,21 +169,8 @@ const depthUniforms = {
     uMiiGroundY: { value: 0 },
 };
 
-// Draws the Miis' shadows on whatever scenery is seen at each pixel (slopes, steps, walls),
-// and nothing over the void. It covers the whole screen and is drawn before the Miis.
-// Without a depth snapshot (WebGPU), it falls back to a flat ground under the lowest Mii.
-function createShadowCatcher(): THREE.Mesh<THREE.PlaneGeometry, THREE.ShadowMaterial> {
-    const mat = new THREE.ShadowMaterial({ opacity: DEFAULT_LIGHT.shadowOpacity, depthWrite: false, depthTest: false });
-    // Drawn first among the opaque objects onto the cleared overlay, so no blending is needed and the Miis cover it.
-    mat.transparent = false;
-    mat.onBeforeCompile = (shader) => {
-        Object.assign(shader.uniforms, depthUniforms);
-        shader.vertexShader = shader.vertexShader
-            .replace('#include <project_vertex>', '#include <project_vertex>\n\tgl_Position = vec4(position.xy, 0.0, 1.0);');
-        shader.fragmentShader = shader.fragmentShader
-            .replace('#include <shadowmask_pars_fragment>', 'vec4 miiShadowCoord;\n' +
-                THREE.ShaderChunk.shadowmask_pars_fragment.replace(/vDirectionalShadowCoord\[ i \]/g, 'miiShadowCoord'))
-            .replace('void main() {', `
+// Uniforms and helpers to read the scenery depth snapshot, shared by the shadow catcher and the depth mask.
+const MII_DEPTH_GLSL = `
 uniform sampler2D uMiiDepth;
 uniform mat4 uMiiClipFromWorld;
 uniform mat4 uMiiWorldFromClip;
@@ -228,6 +215,24 @@ vec4 miiSceneryAt(vec2 uv) {
 \treturn vec4(p, 1.0);
 }
 
+`;
+
+// Draws the Miis' shadows on whatever scenery is seen at each pixel (slopes, steps, walls),
+// and nothing over the void. It covers the whole screen and is drawn before the Miis.
+// Without a depth snapshot (WebGPU), it falls back to a flat ground under the lowest Mii.
+function createShadowCatcher(): THREE.Mesh<THREE.PlaneGeometry, THREE.ShadowMaterial> {
+    const mat = new THREE.ShadowMaterial({ opacity: DEFAULT_LIGHT.shadowOpacity, depthWrite: false, depthTest: false });
+    // Drawn first among the opaque objects onto the cleared overlay, so no blending is needed and the Miis cover it.
+    mat.transparent = false;
+    mat.onBeforeCompile = (shader) => {
+        Object.assign(shader.uniforms, depthUniforms);
+        shader.vertexShader = shader.vertexShader
+            .replace('#include <project_vertex>', '#include <project_vertex>\n\tgl_Position = vec4(position.xy, 0.0, 1.0);');
+        shader.fragmentShader = shader.fragmentShader
+            .replace('#include <shadowmask_pars_fragment>', 'vec4 miiShadowCoord;\n' +
+                THREE.ShaderChunk.shadowmask_pars_fragment.replace(/vDirectionalShadowCoord\[ i \]/g, 'miiShadowCoord'))
+            .replace('void main() {', `
+${MII_DEPTH_GLSL}
 void main() {
 \tvec2 ndc = gl_FragCoord.xy / uMiiResolution * 2.0 - 1.0;
 \tvec4 far = uMiiCamWorldFromClip * vec4(ndc, 1.0, 1.0);
@@ -253,6 +258,44 @@ void main() {
     mesh.receiveShadow = true;
     mesh.frustumCulled = false;
     mesh.renderOrder = -1;
+    return mesh;
+}
+
+// Writes the scenery's depth into the Mii overlay before the Miis are drawn, so a Mii or an object
+// behind a wall, a fence or a hill is hidden by it, as if it were part of the map.
+function createDepthMask(): THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> {
+    const mat = new THREE.ShaderMaterial({
+        uniforms: { ...depthUniforms, uMiiCamClipFromWorld: { value: new THREE.Matrix4() }, uMiiDepthBias: { value: 0 }, uMiiLogDepthFC: { value: 1 } },
+        vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+        fragmentShader: MII_DEPTH_GLSL + `
+uniform mat4 uMiiCamClipFromWorld;
+uniform float uMiiDepthBias;
+uniform float uMiiLogDepthFC;
+void main() {
+\tgl_FragColor = vec4(0.0);
+\tvec2 ndc = gl_FragCoord.xy / uMiiResolution * 2.0 - 1.0;
+\tvec4 far = uMiiCamWorldFromClip * vec4(ndc, 1.0, 1.0);
+\tvec3 ray = normalize(far.xyz / far.w - uMiiCamPos);
+\tvec4 s = miiSceneryAt(ndc * 0.5 + 0.5);
+\tif (uMiiDepthEnabled < 0.5 || s.w == 0.0) { gl_FragDepth = 1.0; return; }
+\t// The snapshot can be a frame or two old: look again where this pixel's ray is at that distance.
+\tvec4 c = uMiiClipFromWorld * vec4(uMiiCamPos + ray * distance(s.xyz, uMiiCamPos), 1.0);
+\tif (c.w > 0.0) {
+\t\tvec4 s2 = miiSceneryAt(c.xy / c.w * 0.5 + 0.5);
+\t\tif (s2.w > 0.0) s = s2;
+\t}
+\t// Pushed back a little, so feet standing on the ground aren't cut.
+\tvec3 p = uMiiCamPos + ray * (dot(s.xyz - uMiiCamPos, ray) + uMiiDepthBias);
+\tvec4 clip = uMiiCamClipFromWorld * vec4(p, 1.0);
+\tif (clip.w <= 0.0) { gl_FragDepth = 1.0; return; }
+\t// Same logarithmic depth as three.js writes for the Miis (logarithmicDepthBuffer).
+\tgl_FragDepth = clamp(log2(1.0 + clip.w) * uMiiLogDepthFC * 0.5, 0.0, 1.0);
+}`,
+        depthTest: false, depthWrite: true, colorWrite: false,
+    });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -2;
     return mesh;
 }
 
@@ -754,6 +797,7 @@ export class MiiLayer implements ViewerOverlay {
     private hemiLight = new THREE.HemisphereLight(0xFFFFFF, 0x808080, 1.6);
     private dirLight = new THREE.DirectionalLight(0xFFFFFF, 1.6);
     private shadowCatcher = createShadowCatcher();
+    private depthMask = createDepthMask();
     private light: LightSettings = { ...DEFAULT_LIGHT };
     private lightDir = new THREE.Vector3();
     private tmpCenter = new THREE.Vector3();
@@ -781,7 +825,7 @@ export class MiiLayer implements ViewerOverlay {
         this.renderer.shadowMap.enabled = true;
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         this.dirLight.shadow.mapSize.set(2048, 2048);
-        this.scene.add(this.hemiLight, this.dirLight, this.dirLight.target, this.shadowCatcher);
+        this.scene.add(this.hemiLight, this.dirLight, this.dirLight.target, this.shadowCatcher, this.depthMask);
         depthUniforms.uMiiShadowMatrix.value = this.dirLight.shadow.matrix;
         this.setLight(this.light);
 
@@ -1205,6 +1249,10 @@ export class MiiLayer implements ViewerOverlay {
 
         depthUniforms.uMiiCamWorldFromClip.value.multiplyMatrices(this.camera.matrixWorld, this.camera.projectionMatrixInverse);
         depthUniforms.uMiiCamPos.value.setFromMatrixPosition(this.camera.matrixWorld);
+        const maskUniforms = this.depthMask.material.uniforms;
+        (maskUniforms.uMiiCamClipFromWorld.value as THREE.Matrix4).multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+        maskUniforms.uMiiDepthBias.value = minSize * 0.08;
+        maskUniforms.uMiiLogDepthFC.value = 2.0 / (Math.log(this.camera.far + 1.0) / Math.LN2);
         this.renderer.getDrawingBufferSize(depthUniforms.uMiiResolution.value);
 
         this.renderer.render(this.scene, this.camera);
