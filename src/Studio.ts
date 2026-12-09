@@ -4060,6 +4060,13 @@ export class VideoRecorder {
             if (this.cameraController !== null)
                 this.cameraController.setElapsedTime(timeInMilliseconds);
             this.viewer.update(updateInfo);
+            let redraw = false;
+            for (const overlay of this.viewer.overlays)
+                if (overlay.syncForRecording !== undefined && await overlay.syncForRecording())
+                    redraw = true;
+            // Same time again: nothing moves, the overlays just use what they waited for.
+            if (redraw)
+                this.viewer.update(updateInfo);
             updateInfo.time += mspf;
 
             const videoFrame = new VideoFrame(this.getFrameSource(width, height, timeInMilliseconds), { timestamp, duration: mspf * 1000 });

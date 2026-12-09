@@ -66,6 +66,9 @@ export interface ViewerOverlay {
     canvas: HTMLCanvasElement;
     render(renderInput: ViewerRenderInput): void;
     prepareForRecording?(): Promise<void>;
+    // Called after each recorded frame is drawn. Resolves true when the overlay needs that frame drawn
+    // again (e.g. data read back from the GPU for this camera only became available now).
+    syncForRecording?(): Promise<boolean>;
 }
 
 function resetGfxStatisticsGroup(group: GfxStatisticsGroup): void {

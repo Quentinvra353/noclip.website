@@ -140,6 +140,19 @@ void main() {
             this.device.destroyReadback(r);
     }
 
+    // Wait for every readback in flight, so the snapshot matches the last frame drawn. Used when
+    // recording, where frames are drawn much faster than the GPU hands the depth back.
+    public async settle(timeoutMs = 500): Promise<boolean> {
+        const start = performance.now();
+        const before = this.serial;
+        this.poll();
+        while (this.inFlight.length > 0 && performance.now() - start < timeoutMs) {
+            await new Promise((resolve) => setTimeout(resolve, 1));
+            this.poll();
+        }
+        return this.serial !== before;
+    }
+
     // Collect finished readbacks; the newest one becomes the snapshot.
     public poll(): void {
         for (let i = 0; i < this.inFlight.length; i++) {
