@@ -411,10 +411,10 @@ export class DirectorCamera implements RecordingCameraController {
         const dir = vec3.create();
         let dist: number;
         if (shot.kind === 'wide' || actors.length === 1 && shot.kind !== 'close') {
-            let halfWidth = size * 0.45;
+            let halfWidth = size * 0.4;
             for (let i = 0; i < actors.length; i++)
-                halfWidth = Math.max(halfWidth, Math.abs(vec3.dot(vec3.sub(vec3.create(), this.actorPos(i), center), right)) + size * 0.45);
-            dist = Math.max(halfWidth * 1.15 / Math.tan(hfov / 2), size * 0.62 / Math.tan(vfov / 2));
+                halfWidth = Math.max(halfWidth, Math.abs(vec3.dot(vec3.sub(vec3.create(), this.actorPos(i), center), right)) + size * 0.4);
+            dist = Math.max(halfWidth * 1.05 / Math.tan(hfov / 2), size * 0.62 / Math.tan(vfov / 2));
             vec3.set(this.target, center[0], minY + size * 0.48, center[2]);
             // Slow push-in and a little drift sideways.
             dist *= 1.06 - 0.08 * k;
@@ -621,6 +621,10 @@ export class Director {
         const right = vec3.cross(vec3.create(), toCamera, vec3.fromValues(0, 1, 0));
         vec3.normalize(right, right);
 
+        // Keep what was placed on this map before, in case it was hand-made.
+        const sceneId = this.currentSceneId();
+        if (sceneId !== null && layer.actors.length > 0 && window.localStorage.getItem(`MiiStudio_Backup_${sceneId}`) === null)
+            window.localStorage.setItem(`MiiStudio_Backup_${sceneId}`, JSON.stringify(layer.actors.map((a) => a.state)));
         layer.clearActors();
         const actors: MiiActor[] = [];
         const n = entries.length;
@@ -805,11 +809,12 @@ export class Director {
         layer.resetClock();
         layer.playing = true;
         src.start();
-        const t0 = ctx.currentTime;
+        // The page clock, not the audio one: a page that wasn't clicked yet can't start sound.
+        const t0 = performance.now();
         try {
             await new Promise<void>((resolve) => {
                 const tick = () => {
-                    const t = ctx.currentTime - t0;
+                    const t = (performance.now() - t0) / 1000;
                     if (!this.previewing || t >= plan.duration)
                         return resolve();
                     layer.clock = t;

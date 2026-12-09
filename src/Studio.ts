@@ -4062,7 +4062,7 @@ export class VideoRecorder {
             this.viewer.update(updateInfo);
             updateInfo.time += mspf;
 
-            const videoFrame = new VideoFrame(this.getFrameSource(width, height, timeInMilliseconds), { timestamp });
+            const videoFrame = new VideoFrame(this.getFrameSource(width, height, timeInMilliseconds), { timestamp, duration: mspf * 1000 });
             timestamp += mspf * 1000; // microseconds
 
             // Force a keyframe every two seconds
