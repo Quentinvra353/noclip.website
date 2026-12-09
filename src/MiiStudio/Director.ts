@@ -713,6 +713,15 @@ export class DirectorCamera implements RecordingCameraController {
             // Three-quarter view from the side of the person listening.
             vec3.scaleAndAdd(dir, toCamera, others, 0.55);
             vec3.scaleAndAdd(dir, dir, right, 0.1 * shot.side);
+            // Turned away (toward a door, another Mii): film the face, from the side it looks to.
+            const yaw = this.plan.entities[subjectIndex].state.yaw * Math.PI / 180;
+            const forward = vec3.fromValues(Math.sin(yaw), 0, Math.cos(yaw));
+            dir[1] = 0;
+            vec3.normalize(dir, dir);
+            if (vec3.dot(forward, dir) < 0.5) {
+                vec3.scale(dir, dir, 0.35);
+                vec3.scaleAndAdd(dir, dir, forward, 0.65);
+            }
             const vfov = this.viewer.camera.fovY, hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.aspect);
             // Vertical: head and chest fill the image (a Mii is about one size tall).
             if (portrait) {
