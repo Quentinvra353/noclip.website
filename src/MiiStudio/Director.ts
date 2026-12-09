@@ -410,7 +410,7 @@ export class DirectorCamera implements RecordingCameraController {
 
         const dir = vec3.create();
         let dist: number;
-        if (shot.kind === 'wide' || actors.length === 1 && shot.kind !== 'close') {
+        if (shot.kind === 'wide') {
             let halfWidth = size * 0.4;
             for (let i = 0; i < actors.length; i++)
                 halfWidth = Math.max(halfWidth, Math.abs(vec3.dot(vec3.sub(vec3.create(), this.actorPos(i), center), right)) + size * 0.4);
@@ -721,11 +721,13 @@ export class Director {
         let side = 1;
         project.lines.forEach((line, i) => {
             const subject = Math.max(0, cast.findIndex((c) => normalizeName(c.id) === normalizeName(line.who)));
-            let kind: 'wide' | 'close' = line.shot === 'wide' || line.shot === 'close' ? line.shot : (i === 0 || actorCount === 1 ? 'wide' : 'close');
+            // Alone on screen (a narrator): alternate wide and close so the image keeps moving.
+            const auto: 'wide' | 'close' = actorCount === 1 ? (i % 2 === 0 ? 'wide' : 'close') : (i === 0 ? 'wide' : 'close');
+            const kind: 'wide' | 'close' = line.shot === 'wide' || line.shot === 'close' ? line.shot : auto;
             // Long lines on a close-up: come back to the wide shot after a while.
             const start = i === 0 ? 0 : line.start! - 0.12;
             const prev = shots[shots.length - 1];
-            if (prev !== undefined && prev.kind === kind && prev.subject === subject && kind === 'close')
+            if (prev !== undefined && prev.kind === kind && prev.subject === subject && (kind === 'close' || actorCount > 1))
                 return;
             side = -side;
             shots.push({ start, end: 0, kind, subject, side });
