@@ -175,16 +175,16 @@ const EMOTION_ALIASES: Record<string, string> = {
     'content': 'smile', 'sourire': 'smile', 'souriant': 'smile', 'heureux': 'smile', 'heureuse': 'smile', 'gentil': 'smile',
     'colere': 'anger', 'enerve': 'anger', 'enervee': 'anger', 'fache': 'anger', 'fachee': 'anger',
     'triste': 'sorrow', 'tristesse': 'sorrow', 'decu': 'sorrow', 'decue': 'sorrow',
-    'surpris': 'surprise', 'surprise': 'surprise', 'choque': 'surprise', 'choquee': 'surprise', 'etonne': 'surprise',
+    'surpris': 'surprise', 'surprise': 'surprise', 'choque': '41', 'choquee': '41', 'etonne': 'surprise', 'bouche bee': '41',
     'yeux fermes': 'blink', 'frustre': 'frustrated', 'frustree': 'frustrated',
     'ennuye': '19', 'ennuyee': '19', 'soupir': '21', 'blase': '21', 'degoute': '23', 'degoutee': '23',
-    'amoureux': '25', 'amoureuse': '25', 'determine': '27', 'determinee': '27', 'motive': '27',
-    'pleure': '29', 'en pleurs': '29', 'grand sourire': '31', 'mort de rire': '31', 'rigole': '31', 'coquin': '33',
-    'fier': '37', 'fiere': '37', 'resolu': '39', 'incredule': '41', 'ruse': '43', 'malin': '43', 'tire la langue': '45',
+    'amoureux': '25', 'amoureuse': '25', 'determine': '27', 'determinee': '27', 'motive': '27', 'triomphant': '28',
+    'pleure': '65', 'en pleurs': '65', 'larmes': '65', 'plisse': '29', 'grand sourire': '31', 'mort de rire': '31', 'rigole': '31', 'coquin': '33',
+    'fier': '37', 'fiere': '37', 'resolu': '27', 'desespere': '39', 'desesperee': '39', 'douleur': '39', 'incredule': '41', 'ruse': '43', 'malin': '43', 'malicieux': '43', 'diabolique': '43', 'tire la langue': '45',
     'innocent': '47', 'innocente': '47', 'miam': '53', 'argent': '55', 'perdu': '57', 'perdue': '57', 'joyeux': '59', 'joyeuse': '59',
-    'vide': '61', 'grognon': '63', 'emu': '65', 'emue': '65', 'supplie': '66', 'chante': '67', 'sidere': '69', 'sideree': '69',
-    'demotive': '70', 'repu': '72', 'endormi': '73', 'fatigue': '73', 'etourdi': '76', 'pas interesse': '79', 'espiegle': '80',
-    'furieux': '81', 'furieuse': '81',
+    'vide': '69', 'grognon': '79', 'inquiet': '63', 'inquiete': '63', 'nerveux': '63', 'stresse': '63', 'pensif': '75', 'hesitant': '75', 'sceptique': '74', 'mefiant': '74', 'emu': '65', 'emue': '65', 'supplie': '66', 'chante': '67', 'sidere': '69', 'sideree': '69',
+    'demotive': '70', 'repu': '72', 'endormi': '73', 'fatigue': '73', 'etourdi': '57', 'gene': '76', 'genee': '76', 'mal a l aise': '76', 'pas interesse': '79', 'espiegle': '80',
+    'furieux': 'anger', 'furieuse': 'anger', 'peur': '81', 'effraye': '81', 'effrayee': '81', 'apeure': '81', 'terrifie': '81',
 };
 
 const POSE_ALIASES: Record<string, string> = {
