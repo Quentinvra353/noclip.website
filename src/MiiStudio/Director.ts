@@ -459,8 +459,10 @@ export class DirectorCamera implements RecordingCameraController {
             let halfWidth = size * 0.4;
             for (let i = 0; i < actors.length; i++)
                 halfWidth = Math.max(halfWidth, Math.abs(vec3.dot(vec3.sub(vec3.create(), this.actorPos(i), center), right)) + size * 0.4);
-            dist = Math.max(halfWidth * 1.05 / Math.tan(hfov / 2), size * 0.62 / Math.tan(vfov / 2));
-            vec3.set(this.target, center[0], minY + size * 0.48, center[2]);
+            // Vertical: leave room for the place around the Mii (about half the height of the image).
+            const halfHeight = this.aspect < 1 ? size * 0.95 : size * 0.62;
+            dist = Math.max(halfWidth * 1.05 / Math.tan(hfov / 2), halfHeight / Math.tan(vfov / 2));
+            vec3.set(this.target, center[0], minY + size * (this.aspect < 1 ? 0.62 : 0.48), center[2]);
             // Slow push-in and a little drift sideways.
             dist *= 1.06 - 0.08 * k;
             vec3.scaleAndAdd(dir, toCamera, right, 0.12 * (k - 0.5) * shot.side);
@@ -473,8 +475,14 @@ export class DirectorCamera implements RecordingCameraController {
             // Three-quarter view from the side of the person listening.
             vec3.scaleAndAdd(dir, toCamera, others, 0.55);
             vec3.scaleAndAdd(dir, dir, right, 0.1 * shot.side);
-            vec3.set(this.target, subject[0], subject[1] + size * 0.6, subject[2]);
-            dist = Math.max(size * 0.42 / Math.tan(vfov / 2), size * 0.38 / Math.tan(hfov / 2));
+            // Vertical: head and chest fill the image. The Mii is about 0.95 * size tall.
+            if (this.aspect < 1) {
+                vec3.set(this.target, subject[0], subject[1] + size * 0.7, subject[2]);
+                dist = size * 0.32 / Math.tan(vfov / 2);
+            } else {
+                vec3.set(this.target, subject[0], subject[1] + size * 0.6, subject[2]);
+                dist = Math.max(size * 0.42 / Math.tan(vfov / 2), size * 0.38 / Math.tan(hfov / 2));
+            }
             dist *= 1.04 - 0.07 * k;
         }
         dir[1] = 0;

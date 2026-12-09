@@ -1105,6 +1105,14 @@ export class MiiLayer implements ViewerOverlay {
         this.resetClock();
     }
 
+    // While recording, the shadows must use the depth of the frame being recorded: after a camera cut,
+    // an older snapshot puts them in the wrong place (the Mii looks like it floats).
+    public async syncForRecording(): Promise<boolean> {
+        if (!this.depth.supported || this.actors.length === 0 || !this.light.shadow)
+            return false;
+        return this.depth.settle();
+    }
+
     public render(viewerInput: ViewerRenderInput): void {
         const backW = viewerInput.backbufferWidth, backH = viewerInput.backbufferHeight;
         if (this.canvas.width !== backW || this.canvas.height !== backH) {
