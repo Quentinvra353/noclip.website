@@ -1215,6 +1215,12 @@ export class MiiPanel extends Panel {
             this.selected = actor;
             return actor;
         },
+        importObject: async (name, glb) => {
+            await this.addModelToLibrary(name, glb);
+            const entry = this.library.find((e) => e.name === name);
+            if (entry === undefined || entry.model === undefined)
+                throw new Error(`Impossible d'importer l'objet « ${name} ».`);
+        },
         sceneChanged: () => { this.changed(); this.rebuild(); },
         setMessage: (m) => this.setMessage(m),
         supersample: () => this.settings.video.supersample,

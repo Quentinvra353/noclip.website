@@ -27,6 +27,8 @@ export interface DirectorLine {
     shot?: 'auto' | 'wide' | 'close';
     // Name of this line's audio file; lines without one share the project's single audio file.
     audio?: string;
+    // Staging cues, at a fraction of the line (from where they sit in the text).
+    cues?: DirectorCue[];
     // Filled in by the director (seconds in the video).
     start?: number;
     end?: number;
@@ -38,6 +40,35 @@ export interface DirectorCastMember {
     // Name of the Mii in the library ("Mes Mii et objets"); the script name when left out.
     mii?: string;
     emotion?: string;
+    // Place on the stage, in Mii heights: x to the right, z away from the camera.
+    x?: number;
+    z?: number;
+    // Who or what they face at the start ("camera" by default).
+    face?: string;
+    hidden?: boolean;
+}
+
+// A 3D object of the stage (a door, a sign…), from the library or a .glb of the linked folder.
+export interface DirectorProp {
+    id: string;
+    // .glb file name (searched in the short's folder and 03_OBJETS_DECORS) or library name.
+    file: string;
+    x: number;
+    z: number;
+    // Height, in Mii heights.
+    size?: number;
+    face?: string;
+    // Extra turn, in degrees.
+    turn?: number;
+    hidden?: boolean;
+}
+
+export type DirectorCueKind = 'show' | 'reveal' | 'wide' | 'close' | 'follow' | 'walk' | 'look' | 'appear' | 'vanish';
+
+export interface DirectorCue {
+    at: number;
+    kind: DirectorCueKind;
+    targets: string[];
 }
 
 export interface DirectorProject {
@@ -48,7 +79,10 @@ export interface DirectorProject {
     // Words matched against the catalogue's tags when the map is "auto".
     mood?: string[];
     cast?: DirectorCastMember[];
+    props?: DirectorProp[];
     lines: DirectorLine[];
+    // Folder of the short in the linked folder, to find the props' files.
+    folderPath?: string;
     // One audio file for the whole dialogue, split on its silences.
     audio?: string;
     // Seconds before the first line, between lines and after the last one.
@@ -71,6 +105,8 @@ export interface DirectorHost {
     supersample(): number;
     // Adds (or updates) a Mii in the library from its .glb and .miiemo files.
     importMii(name: string, glb: File | null, emotions: File | null): Promise<void>;
+    // Adds a 3D object (.glb without a Mii face) to the library.
+    importObject(name: string, glb: File): Promise<void>;
 }
 
 const AUDIO_FILE = /\.(mp3|wav|m4a|ogg|aac|flac)$/i;
@@ -78,10 +114,26 @@ const AUDIO_FILE = /\.(mp3|wav|m4a|ogg|aac|flac)$/i;
 interface Shot {
     start: number;
     end: number;
-    kind: 'wide' | 'close';
+    kind: 'wide' | 'close' | 'show' | 'reveal' | 'follow';
+    // Index in plan.entities.
     subject: number;
+    // What 'show' and 'reveal' frame (indexes in plan.entities).
+    targets: number[];
     // Which side the close-up comes from (+1 / -1), to vary the angles.
     side: number;
+}
+
+// Moves, turns and appearances over time, applied before each frame.
+interface Motion {
+    entity: number;
+    kind: 'walk' | 'look' | 'visible';
+    t0: number;
+    t1: number;
+    from: vec3;
+    to: vec3;
+    yaw0: number;
+    yaw1: number;
+    visible: boolean;
 }
 
 interface Plan {
@@ -90,11 +142,21 @@ interface Plan {
     duration: number;
     audio: AudioBuffer;
     actors: MiiActor[];
+    // Everything placed: the cast (same order as actors) then the objects.
+    entities: MiiActor[];
+    names: string[];
+    start: { position: vec3, yaw: number, visible: boolean }[];
+    motions: Motion[];
     shots: Shot[];
     size: number;
     // Horizontal direction from the scene toward the camera side, and the line the Miis stand on.
     toCamera: vec3;
     right: vec3;
+}
+
+// Library name of a prop: its file name without the extension.
+function libraryNameOf(file: string): string {
+    return file.split(/[\\/]/).pop()!.replace(/\.glb$/i, '');
 }
 
 function normalizeName(s: string): string {
@@ -171,6 +233,73 @@ export function openMouthOf(emotion: string): string | null {
     return pairs[emotion] ?? null;
 }
 
+// "PORTE_G = door.glb @ -1.2, 2.5, taille 1.6, regarde camera, cachée" (the part before @ is
+// optional for "# place:").
+function parseStageSpec(value: string): { id: string, what?: string, x?: number, z?: number, size?: number, face?: string, turn?: number, hidden: boolean } {
+    const [head, ...rest] = value.split('@');
+    const [idPart, whatPart] = head.split('=');
+    const out: { id: string, what?: string, x?: number, z?: number, size?: number, face?: string, turn?: number, hidden: boolean } = { id: idPart.trim(), hidden: false };
+    if (whatPart !== undefined && whatPart.trim() !== '')
+        out.what = whatPart.trim();
+    const parts = rest.join('@').split(',').map((p) => p.trim()).filter((p) => p !== '');
+    const nums: number[] = [];
+    for (const part of parts) {
+        const n = normalizeName(part);
+        if (/^-?\d+(\.\d+)?$/.test(part.replace(',', '.')))
+            nums.push(parseFloat(part));
+        else if (n.startsWith('taille ') || n.startsWith('hauteur '))
+            out.size = parseFloat(part.replace(/^[^\d-]*/, ''));
+        else if (n.startsWith('tourne '))
+            out.turn = parseFloat(part.replace(/^[^\d-]*/, ''));
+        else if (n.startsWith('regarde '))
+            out.face = part.replace(/^\s*regarde\s*/i, '').trim();
+        else if (n === 'cache' || n === 'cachee' || n === 'invisible')
+            out.hidden = true;
+    }
+    if (nums.length >= 1) out.x = nums[0];
+    if (nums.length >= 2) out.z = nums[1];
+    return out;
+}
+
+const CUE_WORDS: [RegExp, DirectorCueKind][] = [
+    [/^montre$/, 'show'], [/^revele$/, 'reveal'], [/^(plan )?large$/, 'wide'], [/^(gros plan|serre)$/, 'close'],
+    [/^(suit|suivi)$/, 'follow'], [/^(va|va vers|marche vers|marche|avance vers)$/, 'walk'], [/^(regarde|se tourne vers)$/, 'look'],
+    [/^(apparait|apparition)$/, 'appear'], [/^(disparait|disparition)$/, 'vanish'],
+];
+
+// "montre: PORTE_G, PORTE_D", "gros plan", "va: PORTE_D"… or null when it isn't a cue.
+export function parseCue(token: string, at: number): DirectorCue | null {
+    const m = token.match(/^\s*([^:]+?)\s*(?::\s*(.*))?$/);
+    if (m === null)
+        return null;
+    const word = normalizeName(m[1]);
+    for (const [re, kind] of CUE_WORDS)
+        if (re.test(word))
+            return { at, kind, targets: (m[2] ?? '').split(/[,;]|\bet\b/).map((t) => t.trim()).filter((t) => t !== '') };
+    return null;
+}
+
+// Takes the {cues} out of a line's text.
+function extractCues(text: string): { text: string, cues: DirectorCue[] } {
+    const plain = text.replace(/\{[^}]*\}/g, ' ').replace(/\s+/g, ' ').trim();
+    const total = Math.max(plain.length, 1);
+    const cues: DirectorCue[] = [];
+    let before = '';
+    let last = 0;
+    for (const m of text.matchAll(/\{([^}]*)\}/g)) {
+        before += text.slice(last, m.index);
+        last = m.index! + m[0].length;
+        const at = Math.min(before.replace(/\s+/g, ' ').trim().length / total, 0.98);
+        for (const part of m[1].split('|')) {
+            const cue = parseCue(part, at);
+            if (cue === null)
+                throw new Error(`« {${m[1]}} » : je ne connais pas cette indication de mise en scène.`);
+            cues.push(cue);
+        }
+    }
+    return { text: plain, cues };
+}
+
 // Reads the script format Quentin writes:
 //   # titre: Le kart volé
 //   # map: auto            (or a scene id like mkwii/beginner_course)
@@ -209,6 +338,26 @@ export function parseScript(text: string): DirectorProject {
                 project.audio = value;
             else if (key === 'pause' || key === 'gap')
                 project.gap = parseFloat(value);
+            else if (key === 'objet' || key === 'object' || key === 'accessoire') {
+                const spec = parseStageSpec(value);
+                if (spec.what === undefined)
+                    throw new Error(`« # objet: ${value} » : écris NOM = fichier.glb @ x, z`);
+                (project.props ??= []).push({ id: spec.id, file: spec.what, x: spec.x ?? 0, z: spec.z ?? 0, size: spec.size, face: spec.face, turn: spec.turn, hidden: spec.hidden });
+            } else if (key === 'perso' || key === 'personnage' || key === 'figurant' || key === 'place') {
+                const spec = parseStageSpec(value);
+                const cast = (project.cast ??= []);
+                let member = cast.find((c) => normalizeName(c.id) === normalizeName(spec.id));
+                if (member === undefined) {
+                    member = { id: spec.id };
+                    cast.push(member);
+                    castIds.set(normalizeName(spec.id), spec.id);
+                }
+                if (spec.what !== undefined) member.mii = spec.what;
+                if (spec.x !== undefined) member.x = spec.x;
+                if (spec.z !== undefined) member.z = spec.z;
+                if (spec.face !== undefined) member.face = spec.face;
+                if (spec.hidden) member.hidden = true;
+            }
             continue;
         }
         const m = line.match(/^([^():]+?)\s*(?:\(([^)]*)\))?\s*:\s*(.+)$/);
@@ -218,10 +367,15 @@ export function parseScript(text: string): DirectorProject {
         const key = normalizeName(who);
         if (!castIds.has(key))
             castIds.set(key, who);
-        const out: DirectorLine = { who: castIds.get(key)!, text: m[3].trim() };
+        const { text: said, cues } = extractCues(m[3].trim());
+        const out: DirectorLine = { who: castIds.get(key)!, text: said, cues };
+        // Inside the brackets, a cue's targets are separated by "et" or "|" (the comma separates tokens).
         for (const token of (m[2] ?? '').split(',').map((s) => s.trim()).filter((s) => s !== '')) {
             const n = normalizeName(token);
-            if (n === 'plan large' || n === 'large')
+            const cue = token.includes(':') && !n.startsWith('reaction') ? parseCue(token.replace(/\|/g, ','), 0) : null;
+            if (cue !== null)
+                cues.unshift(cue);
+            else if (n === 'plan large' || n === 'large')
                 out.shot = 'wide';
             else if (n === 'gros plan' || n === 'serre')
                 out.shot = 'close';
@@ -413,61 +567,135 @@ export function wordChunks(text: string): string[] {
     return out;
 }
 
+function lerpAngle(a: number, b: number, k: number): number {
+    let d = ((b - a) % 360 + 540) % 360 - 180;
+    return a + d * k;
+}
+
+// Puts the moving parts of the scene where they are at time t (seconds).
+export function applyMotions(plan: Plan, t: number): void {
+    plan.entities.forEach((e, i) => {
+        const st = plan.start[i];
+        let pos = st.position, yaw = st.yaw, visible = st.visible;
+        let walking: number | null = null;
+        for (const m of plan.motions) {
+            if (m.entity !== i || m.t0 > t)
+                continue;
+            const k = m.t1 > m.t0 ? Math.min((t - m.t0) / (m.t1 - m.t0), 1) : 1;
+            if (m.kind === 'walk') {
+                pos = vec3.lerp(vec3.create(), m.from, m.to, k);
+                yaw = k < 1 ? lerpAngle(m.yaw0, m.yaw1, Math.min(k * 4, 1)) : m.yaw1;
+                if (k < 1)
+                    walking = (t - m.t0) * 1.7;
+            } else if (m.kind === 'look') {
+                yaw = lerpAngle(m.yaw0, m.yaw1, smooth(k));
+            } else {
+                visible = m.visible;
+            }
+        }
+        const s = e.state;
+        if (s.position[0] !== pos[0] || s.position[1] !== pos[1] || s.position[2] !== pos[2] || s.yaw !== yaw || s.visible !== visible) {
+            s.position = [pos[0], pos[1], pos[2]];
+            s.yaw = yaw;
+            s.visible = visible;
+            e.syncTransform();
+        }
+        e.walkPhase = walking;
+    });
+}
+
 export class DirectorCamera implements RecordingCameraController {
     public durationMs: number;
     private eye = vec3.create();
     private target = vec3.create();
+    private eye2 = vec3.create();
+    private target2 = vec3.create();
     private up = vec3.fromValues(0, 1, 0);
 
     constructor(private viewer: Viewer, private plan: Plan, private aspect: number) {
         this.durationMs = plan.duration * 1000;
     }
 
-    private actorPos(i: number): vec3 {
-        const p = this.plan.actors[i].state.position;
+    private pos(i: number): vec3 {
+        const p = this.plan.entities[i].state.position;
         return vec3.fromValues(p[0], p[1], p[2]);
     }
 
     public setElapsedTime(timeMs: number): void {
         const t = timeMs / 1000;
+        applyMotions(this.plan, t);
         const shots = this.plan.shots;
-        let shot = shots[0];
-        for (const s of shots)
-            if (s.start <= t)
-                shot = s;
+        let index = 0;
+        for (let i = 0; i < shots.length; i++)
+            if (shots[i].start <= t)
+                index = i;
+        const shot = shots[index];
         const k = smooth((t - shot.start) / Math.max(shot.end - shot.start, 0.01));
-        this.frame(shot, k);
+        if (shot.kind === 'reveal') {
+            // From the speaker to what is revealed.
+            const from: Shot = { ...shot, kind: 'close' };
+            this.frame(from, 0);
+            vec3.copy(this.eye2, this.eye);
+            vec3.copy(this.target2, this.target);
+            this.frame({ ...shot, kind: 'show' }, k);
+            const r = smooth((t - shot.start) / Math.min(1.6, Math.max((shot.end - shot.start) * 0.7, 0.3)));
+            vec3.lerp(this.eye, this.eye2, this.eye, r);
+            vec3.lerp(this.target, this.target2, this.target, r);
+        } else {
+            this.frame(shot, k);
+        }
         mat4.targetTo(this.viewer.camera.worldMatrix, this.eye, this.target, this.up);
         this.viewer.camera.worldMatrixUpdated();
     }
 
+    // Camera distance along dir (horizontal, toward the camera) so that every point fits.
+    private fit(points: vec3[], center: vec3, dir: vec3, elevation: number, margin: number): number {
+        const vfov = this.viewer.camera.fovY;
+        const tanV = Math.tan(vfov / 2) * margin, tanH = Math.tan(vfov / 2) * this.aspect * margin;
+        // Camera axes: back (toward the camera), right and up.
+        const back = vec3.fromValues(dir[0] * Math.cos(elevation), Math.sin(elevation), dir[2] * Math.cos(elevation));
+        const right = vec3.normalize(vec3.create(), vec3.cross(vec3.create(), this.up, back));
+        const up = vec3.cross(vec3.create(), back, right);
+        let dist = 0;
+        const rel = vec3.create();
+        for (const p of points) {
+            vec3.sub(rel, p, center);
+            const z = vec3.dot(rel, back);
+            dist = Math.max(dist, z + Math.abs(vec3.dot(rel, right)) / tanH, z + Math.abs(vec3.dot(rel, up)) / tanV);
+        }
+        return dist;
+    }
+
+    // Points that outline these entities (feet, head, and a little on each side).
+    private outline(indexes: number[]): vec3[] {
+        const pts: vec3[] = [];
+        const right = this.plan.right;
+        for (const i of indexes) {
+            const e = this.plan.entities[i];
+            if (!e.state.visible)
+                continue;
+            const p = this.pos(i), h = e.state.size;
+            const w = e.isObject ? h * 0.35 : h * 0.25;
+            for (const y of [0, h])
+                for (const x of [-w, w])
+                    pts.push(vec3.fromValues(p[0] + right[0] * x, p[1] + y, p[2] + right[2] * x));
+        }
+        return pts;
+    }
+
     private frame(shot: Shot, k: number): void {
         const { size, toCamera, right, actors } = this.plan;
-        const vfov = this.viewer.camera.fovY;
-        const hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.aspect);
-        const center = vec3.create();
-        let minY = Infinity;
-        for (let i = 0; i < actors.length; i++) {
-            vec3.add(center, center, this.actorPos(i));
-            minY = Math.min(minY, actors[i].state.position[1]);
-        }
-        vec3.scale(center, center, 1 / actors.length);
-
+        const portrait = this.aspect < 1;
         const dir = vec3.create();
         let dist: number;
-        if (shot.kind === 'wide') {
-            let halfWidth = size * 0.4;
+        let elevation: number;
+        if (shot.kind === 'close' && !this.plan.entities[shot.subject].isObject) {
+            const subjectIndex = shot.subject;
+            const subject = this.pos(subjectIndex);
+            const center = vec3.create();
             for (let i = 0; i < actors.length; i++)
-                halfWidth = Math.max(halfWidth, Math.abs(vec3.dot(vec3.sub(vec3.create(), this.actorPos(i), center), right)) + size * 0.4);
-            // Vertical: leave room for the place around the Mii (about half the height of the image).
-            const halfHeight = this.aspect < 1 ? size * 0.95 : size * 0.62;
-            dist = Math.max(halfWidth * 1.05 / Math.tan(hfov / 2), halfHeight / Math.tan(vfov / 2));
-            vec3.set(this.target, center[0], minY + size * (this.aspect < 1 ? 0.62 : 0.48), center[2]);
-            // Slow push-in and a little drift sideways.
-            dist *= 1.06 - 0.08 * k;
-            vec3.scaleAndAdd(dir, toCamera, right, 0.12 * (k - 0.5) * shot.side);
-        } else {
-            const subject = this.actorPos(shot.subject);
+                vec3.add(center, center, this.pos(i));
+            vec3.scale(center, center, 1 / actors.length);
             const others = vec3.sub(vec3.create(), center, subject);
             others[1] = 0;
             if (vec3.length(others) > 1e-6)
@@ -475,8 +703,9 @@ export class DirectorCamera implements RecordingCameraController {
             // Three-quarter view from the side of the person listening.
             vec3.scaleAndAdd(dir, toCamera, others, 0.55);
             vec3.scaleAndAdd(dir, dir, right, 0.1 * shot.side);
-            // Vertical: head and chest fill the image. The Mii is about 0.95 * size tall.
-            if (this.aspect < 1) {
+            const vfov = this.viewer.camera.fovY, hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.aspect);
+            // Vertical: head and chest fill the image (a Mii is about one size tall).
+            if (portrait) {
                 vec3.set(this.target, subject[0], subject[1] + size * 0.7, subject[2]);
                 dist = size * 0.32 / Math.tan(vfov / 2);
             } else {
@@ -484,12 +713,40 @@ export class DirectorCamera implements RecordingCameraController {
                 dist = Math.max(size * 0.42 / Math.tan(vfov / 2), size * 0.38 / Math.tan(hfov / 2));
             }
             dist *= 1.04 - 0.07 * k;
+            elevation = 4 * Math.PI / 180;
+        } else {
+            // Wide (everyone), show / reveal (the targets), follow (one Mii and around it), close on an object.
+            let indexes: number[];
+            if (shot.kind === 'wide')
+                indexes = this.plan.entities.map((_, i) => i);
+            else if (shot.kind === 'show' || shot.kind === 'reveal')
+                indexes = shot.targets;
+            else
+                indexes = [shot.subject];
+            const pts = this.outline(indexes);
+            if (pts.length === 0)
+                pts.push(...this.outline([shot.subject]));
+            const min = vec3.fromValues(Infinity, Infinity, Infinity), max = vec3.fromValues(-Infinity, -Infinity, -Infinity);
+            for (const p of pts) { vec3.min(min, min, p); vec3.max(max, max, p); }
+            const center = vec3.lerp(vec3.create(), min, max, 0.5);
+            vec3.copy(this.target, center);
+            vec3.scaleAndAdd(dir, toCamera, right, 0.12 * (k - 0.5) * shot.side);
+            dir[1] = 0;
+            vec3.normalize(dir, dir);
+            elevation = (shot.kind === 'wide' ? 9 : shot.kind === 'follow' ? 7 : 12) * Math.PI / 180;
+            // Vertical wide shots leave room for the place around the Miis.
+            const margin = shot.kind === 'wide' ? (portrait ? 0.5 : 0.8) : shot.kind === 'follow' ? 0.55 : 0.8;
+            dist = Math.max(this.fit(pts, center, dir, elevation, margin), size * 0.6);
+            // Slow push-in.
+            dist *= 1.06 - 0.08 * k;
         }
         dir[1] = 0;
         vec3.normalize(dir, dir);
-        const elevation = (shot.kind === 'wide' ? 9 : 4) * Math.PI / 180;
         vec3.scaleAndAdd(this.eye, this.target, dir, dist * Math.cos(elevation));
         this.eye[1] += dist * Math.sin(elevation);
+        let minY = Infinity;
+        for (let i = 0; i < actors.length; i++)
+            minY = Math.min(minY, actors[i].state.position[1]);
         this.eye[1] = Math.max(this.eye[1], minY + size * 0.35);
     }
 }
@@ -535,6 +792,7 @@ export class Director {
         if (script === null)
             throw new Error(`Pas de script (.txt) dans ${path}/01_SCRIPT.`);
         const project = parseScript(script);
+        project.folderPath = path;
         const audio = new Map<string, Blob>();
         const voiceDir = has('02_VOIX') ? `${path}/02_VOIX` : path;
         for (const e of await f.list(voiceDir))
@@ -688,6 +946,53 @@ export class Director {
         return { audio, duration, envelopes };
     }
 
+    // Imports the Miis and objects the script needs from the linked folder, if they aren't in the library yet.
+    private async ensureLibrary(project: DirectorProject): Promise<void> {
+        const ready = this.folder.state === 'ready';
+        for (const c of this.castOf(project)) {
+            const name = c.mii ?? c.id;
+            if (this.host.findLibraryEntry(name)?.model !== undefined || !ready)
+                continue;
+            const dirs = (await this.folder.list('02_PERSONNAGES').catch(() => [])).filter((e) => e.kind === 'directory');
+            const dir = dirs.find((d) => normalizeName(d.name) === normalizeName(name));
+            if (dir !== undefined) {
+                this.host.setMessage(`Réalisateur : import de « ${dir.name} »…`);
+                await this.importMiiFromFolder(`02_PERSONNAGES/${dir.name}`);
+            }
+        }
+        for (const p of project.props ?? []) {
+            const name = libraryNameOf(p.file);
+            const entry = this.host.findLibraryEntry(name);
+            if ((entry?.model !== undefined && entry.object) || !ready)
+                continue;
+            const file = await this.findInFolder(p.file, [project.folderPath, '03_OBJETS_DECORS']);
+            if (file === null)
+                throw new Error(`Objet « ${p.file} » introuvable dans le dossier du short ni dans 03_OBJETS_DECORS.`);
+            this.host.setMessage(`Réalisateur : import de l'objet « ${name} »…`);
+            await this.host.importObject(name, file);
+        }
+    }
+
+    // A file by name in these folders of the linked folder or one level below them.
+    private async findInFolder(fileName: string, dirs: (string | undefined)[]): Promise<File | null> {
+        const want = normalizeName(fileName.split(/[\\/]/).pop()!.replace(/\.glb$/i, ''));
+        for (const dir of dirs) {
+            if (dir === undefined)
+                continue;
+            const entries = await this.folder.list(dir).catch(() => []);
+            const hit = entries.find((e) => e.kind === 'file' && /\.glb$/i.test(e.name) && normalizeName(e.name.replace(/\.glb$/i, '')) === want);
+            if (hit !== undefined)
+                return this.folder.file(`${dir}/${hit.name}`);
+            for (const sub of entries.filter((e) => e.kind === 'directory')) {
+                const inner = await this.folder.list(`${dir}/${sub.name}`).catch(() => []);
+                const h2 = inner.find((e) => e.kind === 'file' && /\.glb$/i.test(e.name) && normalizeName(e.name.replace(/\.glb$/i, '')) === want);
+                if (h2 !== undefined)
+                    return this.folder.file(`${dir}/${sub.name}/${h2.name}`);
+            }
+        }
+        return null;
+    }
+
     private castOf(project: DirectorProject): DirectorCastMember[] {
         const cast = [...(project.cast ?? [])];
         for (const line of project.lines)
@@ -696,7 +1001,7 @@ export class Director {
         return cast;
     }
 
-    private async placeCast(project: DirectorProject, spot: MapSpot): Promise<{ actors: MiiActor[], size: number, toCamera: vec3, right: vec3 }> {
+    private async placeCast(project: DirectorProject, spot: MapSpot): Promise<{ actors: MiiActor[], objects: MiiActor[], size: number, toCamera: vec3, right: vec3 }> {
         const layer = this.host.getLayer()!, viewer = this.host.getViewer()!;
         const cast = this.castOf(project);
         const entries = cast.map((c) => {
@@ -734,26 +1039,61 @@ export class Director {
         layer.clearActors();
         const actors: MiiActor[] = [];
         const n = entries.length;
+        const staged = cast.some((c) => c.x !== undefined || c.z !== undefined) || (project.props ?? []).length > 0;
+        // Stage coordinates (Mii heights, x right, z away from the camera) to the world.
+        const stagePoint = (x: number, z: number) => {
+            const pos = vec3.scaleAndAdd(vec3.create(), g, right, x * size);
+            return vec3.scaleAndAdd(pos, pos, toCamera, -z * size);
+        };
         const gap = size * (n === 2 ? 0.95 : 0.85);
+        const speakers = cast.filter((c) => c.x === undefined && c.z === undefined);
+        const positions: vec3[] = [];
         for (let i = 0; i < n; i++) {
-            const offset = (i - (n - 1) / 2) * gap;
-            // Spread on a slight arc so everyone stays visible.
-            const back = n > 2 ? -Math.abs(offset) * 0.25 : 0;
-            const pos = vec3.scaleAndAdd(vec3.create(), g, right, offset);
-            vec3.scaleAndAdd(pos, pos, toCamera, back);
-            // Face the middle of the group, turned toward the camera.
-            const look = vec3.create();
-            if (n === 1)
-                vec3.copy(look, toCamera);
-            else {
-                vec3.scale(look, right, offset > 0 ? -1 : offset < 0 ? 1 : 0);
-                vec3.scaleAndAdd(look, look, toCamera, n === 2 ? 0.75 : 1.2);
+            const c = cast[i];
+            if (c.x !== undefined || c.z !== undefined) {
+                positions.push(stagePoint(c.x ?? 0, c.z ?? 0));
+                continue;
             }
-            const yaw = Math.atan2(look[0], look[2]) * 180 / Math.PI;
+            const k = speakers.indexOf(c), m = speakers.length;
+            const offset = (k - (m - 1) / 2) * gap;
+            // Spread on a slight arc so everyone stays visible.
+            const back = m > 2 ? -Math.abs(offset) * 0.25 : 0;
+            const pos = vec3.scaleAndAdd(vec3.create(), g, right, offset);
+            positions.push(vec3.scaleAndAdd(pos, pos, toCamera, back));
+        }
+        const propList = project.props ?? [];
+        const propPositions = propList.map((p) => stagePoint(p.x, p.z));
+        const named = (who: string | undefined): vec3 | null => {
+            if (who === undefined)
+                return null;
+            const ci = cast.findIndex((c) => normalizeName(c.id) === normalizeName(who));
+            if (ci >= 0) return positions[ci];
+            const pi = propList.findIndex((p) => normalizeName(p.id) === normalizeName(who));
+            return pi >= 0 ? propPositions[pi] : null;
+        };
+        const yawToward = (from: vec3, to: vec3) => Math.atan2(to[0] - from[0], to[2] - from[2]) * 180 / Math.PI;
+        const cameraYaw = Math.atan2(toCamera[0], toCamera[2]) * 180 / Math.PI;
+
+        for (let i = 0; i < n; i++) {
+            const pos = positions[i];
+            let yaw: number;
+            const faceTarget = named(cast[i].face);
+            if (faceTarget !== null)
+                yaw = yawToward(pos, faceTarget);
+            else if (staged || n === 1)
+                yaw = cameraYaw;
+            else {
+                // Face the middle of the group, turned toward the camera.
+                const k = speakers.indexOf(cast[i]), m = speakers.length;
+                const offset = (k - (m - 1) / 2) * gap;
+                const look = vec3.scale(vec3.create(), right, offset > 0 ? -1 : offset < 0 ? 1 : 0);
+                vec3.scaleAndAdd(look, look, toCamera, m === 2 ? 0.75 : 1.2);
+                yaw = Math.atan2(look[0], look[2]) * 180 / Math.PI;
+            }
             const entry = entries[i];
             const state: MiiActorState = {
                 name: entry.name, data: '', gender: 0, favoriteColor: 0, height: 64, build: 64,
-                bodyModel: 'miitomo', position: [pos[0], pos[1], pos[2]], yaw, size, visible: true,
+                bodyModel: 'miitomo', position: [pos[0], pos[1], pos[2]], yaw, size, visible: !cast[i].hidden,
                 steps: [{ time: 0, animation: 'Wait', expression: 'normal' }],
                 model: entry.model, faces: { ...entry.faces },
             };
@@ -761,10 +1101,30 @@ export class Director {
             layer.dropToGround(actor);
             actors.push(actor);
         }
-        return { actors, size, toCamera, right };
+
+        const objects: MiiActor[] = [];
+        for (let i = 0; i < propList.length; i++) {
+            const p = propList[i];
+            const entry = this.host.findLibraryEntry(libraryNameOf(p.file));
+            if (entry === undefined || entry.model === undefined)
+                throw new Error(`Objet « ${p.file} » introuvable : mets le .glb dans le dossier du short ou dans 03_OBJETS_DECORS.`);
+            const pos = propPositions[i];
+            const faceTarget = named(p.face);
+            const yaw = (faceTarget !== null ? yawToward(pos, faceTarget) : cameraYaw) + (p.turn ?? 0);
+            const state: MiiActorState = {
+                name: p.id, data: '', gender: 0, favoriteColor: 0, height: 64, build: 64,
+                bodyModel: 'miitomo', position: [pos[0], pos[1], pos[2]], yaw, size: size * (p.size ?? 1), visible: !p.hidden,
+                steps: [{ time: 0, animation: '', expression: 'normal' }],
+                model: entry.model, faces: {},
+            };
+            const actor = await this.host.addActorState(state);
+            layer.dropToGround(actor);
+            objects.push(actor);
+        }
+        return { actors, objects, size, toCamera, right };
     }
 
-    private buildSequences(project: DirectorProject, actors: MiiActor[], envelopes: Uint8Array[], duration: number): void {
+    private buildSequences(project: DirectorProject, actors: MiiActor[], envelopes: Uint8Array[], duration: number, motions: Motion[]): void {
         const cast = this.castOf(project);
         const indexOf = (who: string) => cast.findIndex((c) => normalizeName(c.id) === normalizeName(who));
         const rand = mulberry32(project.lines.length * 7919 + Math.round(duration * 1000));
@@ -810,6 +1170,9 @@ export class Director {
                         expression = face(line.reaction, base);
                     }
                 }
+                // Walking: the plain standing pose, the legs and arms are swung over it.
+                if (motions.some((m) => m.entity === a && m.kind === 'walk' && t >= m.t0 && t < m.t1))
+                    animation = 'Wait';
                 if (!speaking && blinks.some((b) => t >= b && t < b + 0.13) && has.has('blink'))
                     expression = 'blink';
                 const prev = steps[steps.length - 1];
@@ -821,23 +1184,112 @@ export class Director {
         }
     }
 
-    private planShots(project: DirectorProject, actorCount: number, duration: number): Shot[] {
-        const cast = this.castOf(project);
+    // When each cue happens, in seconds.
+    private cueTimes(project: DirectorProject): { t: number, line: DirectorLine, cue: DirectorCue }[] {
+        const out: { t: number, line: DirectorLine, cue: DirectorCue }[] = [];
+        for (const line of project.lines)
+            for (const cue of line.cues ?? [])
+                out.push({ t: line.start! + cue.at * (line.end! - line.start!), line, cue });
+        return out.sort((a, b) => a.t - b.t);
+    }
+
+    private entityIndex(names: string[], who: string): number {
+        return names.indexOf(normalizeName(who));
+    }
+
+    // Walks, turns and appearances from the cues.
+    private planMotions(project: DirectorProject, entities: MiiActor[], names: string[], size: number): Motion[] {
+        const motions: Motion[] = [];
+        const pos = entities.map((e) => vec3.fromValues(e.state.position[0], e.state.position[1], e.state.position[2]));
+        const yaw = entities.map((e) => e.state.yaw);
+        const yawToward = (from: vec3, to: vec3) => Math.atan2(to[0] - from[0], to[2] - from[2]) * 180 / Math.PI;
+        for (const { t, line, cue } of this.cueTimes(project)) {
+            const speaker = this.entityIndex(names, line.who);
+            const targets = cue.targets.map((n) => {
+                const i = this.entityIndex(names, n);
+                if (i < 0)
+                    throw new Error(`« ${n} » (dans « ${line.text.slice(0, 40)}… ») n'est ni un personnage ni un objet de la scène.`);
+                return i;
+            });
+            if (cue.kind === 'walk' && speaker >= 0 && targets.length > 0) {
+                const goal = pos[targets[0]];
+                const from = vec3.clone(pos[speaker]);
+                const away = vec3.sub(vec3.create(), from, goal);
+                away[1] = 0;
+                const d = vec3.length(away);
+                // Stop just in front of it.
+                const stop = Math.min(size * 0.55, d);
+                const to = vec3.scaleAndAdd(vec3.create(), goal, vec3.normalize(away, away), stop);
+                to[1] = goal[1];
+                const dist = Math.max(d - stop, 0);
+                const t1 = t + Math.max(dist / (size * 1.3), 0.5);
+                const y = dist > 1e-3 ? yawToward(from, to) : yaw[speaker];
+                motions.push({ entity: speaker, kind: 'walk', t0: t, t1, from, to, yaw0: yaw[speaker], yaw1: y, visible: true });
+                pos[speaker] = to;
+                yaw[speaker] = y;
+            } else if (cue.kind === 'look' && speaker >= 0 && targets.length > 0) {
+                const y = cue.targets[0] && normalizeName(cue.targets[0]) === 'camera' ? yaw[speaker] : yawToward(pos[speaker], pos[targets[0]]);
+                motions.push({ entity: speaker, kind: 'look', t0: t, t1: t + 0.35, from: pos[speaker], to: pos[speaker], yaw0: yaw[speaker], yaw1: y, visible: true });
+                yaw[speaker] = y;
+            } else if (cue.kind === 'appear' || cue.kind === 'vanish') {
+                for (const i of targets)
+                    motions.push({ entity: i, kind: 'visible', t0: t, t1: t, from: pos[i], to: pos[i], yaw0: yaw[i], yaw1: yaw[i], visible: cue.kind === 'appear' });
+            }
+        }
+        return motions;
+    }
+
+    private planShots(project: DirectorProject, names: string[], duration: number): Shot[] {
+        const speakers = new Set(project.lines.map((l) => normalizeName(l.who)));
+        const single = speakers.size === 1;
         const shots: Shot[] = [];
         let side = 1;
-        project.lines.forEach((line, i) => {
-            const subject = Math.max(0, cast.findIndex((c) => normalizeName(c.id) === normalizeName(line.who)));
-            // Alone on screen (a narrator): alternate wide and close so the image keeps moving.
-            const auto: 'wide' | 'close' = actorCount === 1 ? (i % 2 === 0 ? 'wide' : 'close') : (i === 0 ? 'wide' : 'close');
-            const kind: 'wide' | 'close' = line.shot === 'wide' || line.shot === 'close' ? line.shot : auto;
-            // Long lines on a close-up: come back to the wide shot after a while.
-            const start = i === 0 ? 0 : line.start! - 0.12;
+        const push = (shot: Omit<Shot, 'end' | 'side'>) => {
             const prev = shots[shots.length - 1];
-            if (prev !== undefined && prev.kind === kind && prev.subject === subject && (kind === 'close' || actorCount > 1))
-                return;
+            // Two cuts too close together: the later one wins.
+            if (prev !== undefined && shot.start - prev.start < 0.6)
+                shots.pop();
             side = -side;
-            shots.push({ start, end: 0, kind, subject, side });
+            shots.push({ ...shot, end: 0, side });
+        };
+        const cues = this.cueTimes(project);
+        const cameraCue = (c: DirectorCue) => c.kind === 'show' || c.kind === 'reveal' || c.kind === 'wide' || c.kind === 'close' || c.kind === 'follow';
+        project.lines.forEach((line, i) => {
+            const subject = Math.max(0, this.entityIndex(names, line.who));
+            const start = i === 0 ? 0 : line.start! - 0.12;
+            const own = (line.cues ?? []).filter(cameraCue);
+            // A camera cue at the very start of the line replaces the automatic shot.
+            if (own.length > 0 && own[0].at < 0.05)
+                return;
+            // Alone on screen (a narrator): alternate wide and close so the image keeps moving.
+            const auto: 'wide' | 'close' = single ? (i % 2 === 0 ? 'wide' : 'close') : (i === 0 ? 'wide' : 'close');
+            const kind: 'wide' | 'close' = line.shot === 'wide' || line.shot === 'close' ? line.shot : auto;
+            const prev = shots[shots.length - 1];
+            if (prev !== undefined && prev.kind === kind && prev.subject === subject && (kind === 'close' || !single))
+                return;
+            push({ start, kind, subject, targets: [] });
         });
+        // Cue shots, merged in time order.
+        const auto = shots.splice(0);
+        const all: Omit<Shot, 'end' | 'side'>[] = auto.map((s) => ({ start: s.start, kind: s.kind, subject: s.subject, targets: s.targets }));
+        for (const { t, line, cue } of cues) {
+            if (!cameraCue(cue))
+                continue;
+            const speaker = Math.max(0, this.entityIndex(names, line.who));
+            const targets = cue.targets.map((n) => this.entityIndex(names, n)).filter((i) => i >= 0);
+            const start = cue.at < 0.05 ? Math.max(0, line.start! - 0.12) : t;
+            if (cue.kind === 'close' || cue.kind === 'follow')
+                all.push({ start, kind: cue.kind, subject: targets[0] ?? speaker, targets: [] });
+            else if (cue.kind === 'wide')
+                all.push({ start, kind: 'wide', subject: speaker, targets: [] });
+            else
+                all.push({ start, kind: cue.kind === 'reveal' ? 'reveal' : 'show', subject: speaker, targets: targets.length > 0 ? targets : [speaker] });
+        }
+        all.sort((a, b) => a.start - b.start);
+        if (all.length > 0)
+            all[0].start = 0;
+        for (const s of all)
+            push(s);
         for (let i = 0; i < shots.length; i++)
             shots[i].end = i + 1 < shots.length ? shots[i + 1].start : duration;
         return shots;
@@ -886,10 +1338,16 @@ export class Director {
         const spot = this.pickSpot(project);
         await this.loadSpot(spot);
         this.host.setMessage(`Réalisateur : placement des Mii sur ${spot.title}…`);
-        const { actors, size, toCamera, right } = await this.placeCast(project, spot);
-        this.buildSequences(project, actors, envelopes, duration);
-        const shots = this.planShots(project, actors.length, duration);
-        const plan: Plan = { project, spot, duration, audio: mix, actors, shots, size, toCamera, right };
+        await this.ensureLibrary(project);
+        const { actors, objects, size, toCamera, right } = await this.placeCast(project, spot);
+        const entities = [...actors, ...objects];
+        const names = [...this.castOf(project).map((c) => normalizeName(c.id)), ...(project.props ?? []).map((p) => normalizeName(p.id))];
+        const start = entities.map((e) => ({ position: vec3.fromValues(e.state.position[0], e.state.position[1], e.state.position[2]), yaw: e.state.yaw, visible: e.state.visible }));
+        const motions = this.planMotions(project, entities, names, size);
+        this.buildSequences(project, actors, envelopes, duration, motions);
+        const shots = this.planShots(project, names, duration);
+        const plan: Plan = { project, spot, duration, audio: mix, actors, entities, names, start, motions, shots, size, toCamera, right };
+        applyMotions(plan, 0);
         this.lastPlan = plan;
         layer.resetClock();
         this.host.sceneChanged();
