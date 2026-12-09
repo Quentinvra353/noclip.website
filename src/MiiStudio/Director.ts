@@ -79,6 +79,8 @@ export interface DirectorProject {
     // Words matched against the catalogue's tags when the map is "auto".
     mood?: string[];
     cast?: DirectorCastMember[];
+    // Mii who acts the narrator's lines (the first cast member when left out).
+    actor?: string;
     props?: DirectorProp[];
     lines: DirectorLine[];
     // Folder of the short in the linked folder, to find the props' files.
@@ -159,6 +161,11 @@ function libraryNameOf(file: string): string {
     return file.split(/[\\/]/).pop()!.replace(/\.glb$/i, '');
 }
 
+// Lines said by the narrator are a voice-over: the acting Mii doesn't move its lips.
+export function isNarrator(who: string): boolean {
+    return ['narrateur', 'narratrice', 'narrator', 'voix off', 'voixoff', 'off'].includes(normalizeName(who));
+}
+
 function normalizeName(s: string): string {
     return s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
@@ -168,16 +175,16 @@ const EMOTION_ALIASES: Record<string, string> = {
     'content': 'smile', 'sourire': 'smile', 'souriant': 'smile', 'heureux': 'smile', 'heureuse': 'smile', 'gentil': 'smile',
     'colere': 'anger', 'enerve': 'anger', 'enervee': 'anger', 'fache': 'anger', 'fachee': 'anger',
     'triste': 'sorrow', 'tristesse': 'sorrow', 'decu': 'sorrow', 'decue': 'sorrow',
-    'surpris': 'surprise', 'surprise': 'surprise', 'choque': 'surprise', 'choquee': 'surprise', 'etonne': 'surprise',
+    'surpris': 'surprise', 'surprise': 'surprise', 'choque': '41', 'choquee': '41', 'etonne': 'surprise', 'bouche bee': '41',
     'yeux fermes': 'blink', 'frustre': 'frustrated', 'frustree': 'frustrated',
     'ennuye': '19', 'ennuyee': '19', 'soupir': '21', 'blase': '21', 'degoute': '23', 'degoutee': '23',
-    'amoureux': '25', 'amoureuse': '25', 'determine': '27', 'determinee': '27', 'motive': '27',
-    'pleure': '29', 'en pleurs': '29', 'grand sourire': '31', 'mort de rire': '31', 'rigole': '31', 'coquin': '33',
-    'fier': '37', 'fiere': '37', 'resolu': '39', 'incredule': '41', 'ruse': '43', 'malin': '43', 'tire la langue': '45',
+    'amoureux': '25', 'amoureuse': '25', 'determine': '27', 'determinee': '27', 'motive': '27', 'triomphant': '28',
+    'pleure': '65', 'en pleurs': '65', 'larmes': '65', 'plisse': '29', 'grand sourire': '31', 'mort de rire': '31', 'rigole': '31', 'coquin': '33',
+    'fier': '37', 'fiere': '37', 'resolu': '27', 'desespere': '39', 'desesperee': '39', 'douleur': '39', 'incredule': '41', 'ruse': '43', 'malin': '43', 'malicieux': '43', 'diabolique': '43', 'tire la langue': '45',
     'innocent': '47', 'innocente': '47', 'miam': '53', 'argent': '55', 'perdu': '57', 'perdue': '57', 'joyeux': '59', 'joyeuse': '59',
-    'vide': '61', 'grognon': '63', 'emu': '65', 'emue': '65', 'supplie': '66', 'chante': '67', 'sidere': '69', 'sideree': '69',
-    'demotive': '70', 'repu': '72', 'endormi': '73', 'fatigue': '73', 'etourdi': '76', 'pas interesse': '79', 'espiegle': '80',
-    'furieux': '81', 'furieuse': '81',
+    'vide': '69', 'grognon': '79', 'inquiet': '63', 'inquiete': '63', 'nerveux': '63', 'stresse': '63', 'pensif': '75', 'hesitant': '75', 'sceptique': '74', 'mefiant': '74', 'emu': '65', 'emue': '65', 'supplie': '66', 'chante': '67', 'sidere': '69', 'sideree': '69',
+    'demotive': '70', 'repu': '72', 'endormi': '73', 'fatigue': '73', 'etourdi': '57', 'gene': '76', 'genee': '76', 'mal a l aise': '76', 'pas interesse': '79', 'espiegle': '80',
+    'furieux': 'anger', 'furieuse': 'anger', 'peur': '81', 'effraye': '81', 'effrayee': '81', 'apeure': '81', 'terrifie': '81',
 };
 
 const POSE_ALIASES: Record<string, string> = {
@@ -336,6 +343,8 @@ export function parseScript(text: string): DirectorProject {
                 project.subtitles = !/^(non|no|off|0|false)$/.test(normalizeName(value));
             else if (key === 'audio')
                 project.audio = value;
+            else if (key === 'acteur' || key === 'actor')
+                project.actor = value;
             else if (key === 'pause' || key === 'gap')
                 project.gap = parseFloat(value);
             else if (key === 'objet' || key === 'object' || key === 'accessoire') {
@@ -467,9 +476,10 @@ export function mouthTrack(env: Float32Array): Uint8Array {
     for (let i = 0; i < env.length; i++) {
         held++;
         const want = open ? (env[i] > closeAt ? 1 : 0) : (env[i] > openAt ? 1 : 0);
-        // Long vowels: close briefly every ~0.2 s so the mouth keeps moving.
-        const flap = open && held > 12 ? 0 : want;
-        if (flap !== open && held >= 3) {
+        // Long vowels: close briefly every ~0.25 s so the mouth keeps moving. At least 5 hops (~80 ms)
+        // per state, about the pace of syllables, so the face never flickers.
+        const flap = open && held > 15 ? 0 : want;
+        if (flap !== open && held >= 5) {
             open = flap;
             held = 0;
         }
@@ -734,9 +744,10 @@ export class DirectorCamera implements RecordingCameraController {
             vec3.scaleAndAdd(dir, toCamera, right, 0.12 * (k - 0.5) * shot.side);
             dir[1] = 0;
             vec3.normalize(dir, dir);
-            elevation = (shot.kind === 'wide' ? 9 : shot.kind === 'follow' ? 7 : 12) * Math.PI / 180;
+            // Never from below: show the objects from a little above, with some room around them.
+            elevation = (shot.kind === 'wide' ? 10 : shot.kind === 'follow' ? 8 : 15) * Math.PI / 180;
             // Vertical wide shots leave room for the place around the Miis.
-            const margin = shot.kind === 'wide' ? (portrait ? 0.75 : 0.8) : shot.kind === 'follow' ? 0.55 : 0.8;
+            const margin = shot.kind === 'wide' ? (portrait ? 0.75 : 0.8) : shot.kind === 'follow' ? 0.55 : 0.62;
             dist = Math.max(this.fit(pts, center, dir, elevation, margin), size * 0.6);
             // Slow push-in.
             dist *= 1.06 - 0.08 * k;
@@ -997,8 +1008,12 @@ export class Director {
     private castOf(project: DirectorProject): DirectorCastMember[] {
         const cast = [...(project.cast ?? [])];
         for (const line of project.lines)
-            if (!cast.some((c) => normalizeName(c.id) === normalizeName(line.who)))
+            if (!isNarrator(line.who) && !cast.some((c) => normalizeName(c.id) === normalizeName(line.who)))
                 cast.push({ id: line.who });
+        if (project.actor !== undefined && !cast.some((c) => normalizeName(c.id) === normalizeName(project.actor!)))
+            cast.push({ id: project.actor });
+        if (cast.length === 0)
+            throw new Error('Le narrateur a besoin d\'un Mii à l\'écran : ajoute « # acteur: NOM_DU_MII ».');
         return cast;
     }
 
@@ -1160,18 +1175,25 @@ export class Director {
                         current = i;
                 if (current >= 0) {
                     const line = project.lines[current];
-                    const speaker = indexOf(line.who) === a;
+                    const speaker = indexOf(this.actorOf(project, line)) === a;
+                    const talks = !isNarrator(line.who);
                     const active = t <= line.end! + 0.35;
                     if (speaker && active) {
-                        speaking = true;
                         animation = line.pose ?? 'Wait';
                         const emo = face(line.emotion, base);
                         expression = emo;
-                        const k = Math.floor((t - line.start!) / HOP);
-                        const track = envelopes[current];
-                        if (k >= 0 && k < track.length && track[k]) {
-                            const open = openMouthOf(emo);
-                            expression = open !== null && has.has(open) ? open : (has.has('normal_open_mouth') ? 'normal_open_mouth' : emo);
+                        if (talks && t >= line.start! && t <= line.end!) {
+                            speaking = true;
+                            // Talk with the same face, mouth open and closed. A face without an open-mouth
+                            // version talks with the plain face for the whole line, never switching back and forth.
+                            const pair = openMouthOf(emo);
+                            const closed = pair !== null && has.has(pair) ? emo : 'normal';
+                            const open = pair !== null && has.has(pair) ? pair : 'normal_open_mouth';
+                            expression = closed;
+                            const k = Math.floor((t - line.start!) / HOP);
+                            const track = envelopes[current];
+                            if (k >= 0 && k < track.length && track[k] && has.has(open))
+                                expression = open;
                         }
                     } else if (!speaker && line.reaction !== undefined && active) {
                         expression = face(line.reaction, base);
@@ -1189,6 +1211,13 @@ export class Director {
             steps[0].time = 0;
             actor.state.steps = steps;
         }
+    }
+
+    // The Mii on screen for this line: its speaker, or the acting Mii for the narrator.
+    private actorOf(project: DirectorProject, line: DirectorLine): string {
+        if (!isNarrator(line.who))
+            return line.who;
+        return project.actor ?? this.castOf(project)[0].id;
     }
 
     // When each cue happens, in seconds.
@@ -1211,7 +1240,7 @@ export class Director {
         const yaw = entities.map((e) => e.state.yaw);
         const yawToward = (from: vec3, to: vec3) => Math.atan2(to[0] - from[0], to[2] - from[2]) * 180 / Math.PI;
         for (const { t, line, cue } of this.cueTimes(project)) {
-            const speaker = this.entityIndex(names, line.who);
+            const speaker = this.entityIndex(names, this.actorOf(project, line));
             const targets = cue.targets.map((n) => {
                 const i = this.entityIndex(names, n);
                 if (i < 0)
@@ -1247,7 +1276,7 @@ export class Director {
     }
 
     private planShots(project: DirectorProject, names: string[], duration: number): Shot[] {
-        const speakers = new Set(project.lines.map((l) => normalizeName(l.who)));
+        const speakers = new Set(project.lines.map((l) => normalizeName(this.actorOf(project, l))));
         const single = speakers.size === 1;
         const shots: Shot[] = [];
         let side = 1;
@@ -1262,7 +1291,7 @@ export class Director {
         const cues = this.cueTimes(project);
         const cameraCue = (c: DirectorCue) => c.kind === 'show' || c.kind === 'reveal' || c.kind === 'wide' || c.kind === 'close' || c.kind === 'follow';
         project.lines.forEach((line, i) => {
-            const subject = Math.max(0, this.entityIndex(names, line.who));
+            const subject = Math.max(0, this.entityIndex(names, this.actorOf(project, line)));
             const start = i === 0 ? 0 : line.start! - 0.12;
             const own = (line.cues ?? []).filter(cameraCue);
             // A camera cue at the very start of the line replaces the automatic shot.
@@ -1282,7 +1311,7 @@ export class Director {
         for (const { t, line, cue } of cues) {
             if (!cameraCue(cue))
                 continue;
-            const speaker = Math.max(0, this.entityIndex(names, line.who));
+            const speaker = Math.max(0, this.entityIndex(names, this.actorOf(project, line)));
             const targets = cue.targets.map((n) => this.entityIndex(names, n)).filter((i) => i >= 0);
             const start = cue.at < 0.05 ? Math.max(0, line.start! - 0.12) : t;
             if (cue.kind === 'close' || cue.kind === 'follow')
