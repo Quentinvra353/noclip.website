@@ -636,10 +636,48 @@ export class MiiActor {
         this.applyStepAt(this.layer.clock, true);
     }
 
+    // Walk cycle (in cycles) set by the director while the Mii moves, or null. The Miitomo clips
+    // have no walk: the legs and arms are swung over the current pose.
+    public walkPhase: number | null = null;
+    private walkBones: Record<string, THREE.Object3D | undefined> | null = null;
+
+    private applyWalk(): void {
+        if (this.walkPhase === null || this.body === null || this.isObject)
+            return;
+        if (this.walkBones === null) {
+            this.walkBones = {};
+            for (const n of ['Skl_Root', 'Leg_1_L', 'Leg_1_R', 'Leg_2_L', 'Leg_2_R', 'Arm_1_L', 'Arm_1_R'])
+                this.walkBones[n] = this.body.getObjectByName(n);
+        }
+        const b = this.walkBones;
+        this.root.updateMatrixWorld(true);
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.root.getWorldQuaternion(this.tmpQuat));
+        const pw = new THREE.Quaternion(), q = new THREE.Quaternion();
+        const swing = (bone: THREE.Object3D | undefined, angle: number) => {
+            if (bone === undefined || bone.parent === null)
+                return;
+            bone.parent.getWorldQuaternion(pw);
+            q.setFromAxisAngle(right, angle);
+            // The world rotation, in the parent's frame.
+            bone.quaternion.premultiply(pw.clone().invert().multiply(q).multiply(pw));
+            bone.updateMatrixWorld(true);
+        };
+        const ph = this.walkPhase * Math.PI * 2, s = Math.sin(ph);
+        swing(b.Leg_1_L, 0.5 * s);
+        swing(b.Leg_1_R, -0.5 * s);
+        swing(b.Leg_2_L, Math.max(0, -s) * 0.7);
+        swing(b.Leg_2_R, Math.max(0, s) * 0.7);
+        swing(b.Arm_1_L, -0.45 * s);
+        swing(b.Arm_1_R, 0.45 * s);
+        if (b.Skl_Root !== undefined)
+            b.Skl_Root.position.y += Math.abs(Math.cos(ph)) * this.bodyHeight * 0.012;
+    }
+
     public update(dt: number, time: number): void {
         this.applyStepAt(time);
         if (this.mixer !== null)
             this.mixer.update(dt);
+        this.applyWalk();
 
         if (this.isImported())
             return;
