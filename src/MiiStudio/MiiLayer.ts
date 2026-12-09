@@ -543,6 +543,20 @@ export class MiiActor {
         this.root.visible = s.visible;
     }
 
+    // Width (x) and depth (z) of the model in its own axes, as fractions of its height.
+    public footprint(): [number, number] {
+        if (this.body === null)
+            return [1, 1];
+        const yaw = this.root.rotation.y;
+        this.root.rotation.y = 0;
+        this.root.updateMatrixWorld(true);
+        const box = new THREE.Box3().setFromObject(this.body);
+        this.root.rotation.y = yaw;
+        this.root.updateMatrixWorld(true);
+        const h = Math.max(box.max.y - box.min.y, 1e-6);
+        return [(box.max.x - box.min.x) / h, (box.max.z - box.min.z) / h];
+    }
+
     public getStepAt(time: number): MiiStep {
         const steps = this.state.steps;
         let active = steps[0];

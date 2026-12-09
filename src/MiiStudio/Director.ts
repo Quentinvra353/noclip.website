@@ -706,8 +706,9 @@ export class DirectorCamera implements RecordingCameraController {
             const vfov = this.viewer.camera.fovY, hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.aspect);
             // Vertical: head and chest fill the image (a Mii is about one size tall).
             if (portrait) {
-                vec3.set(this.target, subject[0], subject[1] + size * 0.7, subject[2]);
-                dist = size * 0.32 / Math.tan(vfov / 2);
+                // The head is wide: keep it whole across the narrow image.
+                vec3.set(this.target, subject[0], subject[1] + size * 0.68, subject[2]);
+                dist = Math.max(size * 0.32 / Math.tan(vfov / 2), size * 0.27 / Math.tan(hfov / 2));
             } else {
                 vec3.set(this.target, subject[0], subject[1] + size * 0.6, subject[2]);
                 dist = Math.max(size * 0.42 / Math.tan(vfov / 2), size * 0.38 / Math.tan(hfov / 2));
@@ -735,7 +736,7 @@ export class DirectorCamera implements RecordingCameraController {
             vec3.normalize(dir, dir);
             elevation = (shot.kind === 'wide' ? 9 : shot.kind === 'follow' ? 7 : 12) * Math.PI / 180;
             // Vertical wide shots leave room for the place around the Miis.
-            const margin = shot.kind === 'wide' ? (portrait ? 0.5 : 0.8) : shot.kind === 'follow' ? 0.55 : 0.8;
+            const margin = shot.kind === 'wide' ? (portrait ? 0.75 : 0.8) : shot.kind === 'follow' ? 0.55 : 0.8;
             dist = Math.max(this.fit(pts, center, dir, elevation, margin), size * 0.6);
             // Slow push-in.
             dist *= 1.06 - 0.08 * k;
@@ -1119,6 +1120,12 @@ export class Director {
             };
             const actor = await this.host.addActorState(state);
             layer.dropToGround(actor);
+            // A flat model (a door, a sign) seen edge-on from the front: turn it to face the camera.
+            const [w, d] = actor.footprint();
+            if (d > w * 2 && p.turn === undefined) {
+                actor.state.yaw += 90;
+                actor.syncTransform();
+            }
             objects.push(actor);
         }
         return { actors, objects, size, toCamera, right };
