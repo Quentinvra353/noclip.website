@@ -5,6 +5,7 @@ import { GlobalSaveManager } from '../SaveManager.js';
 import { FAVORITE_COLOR_NAMES, MiiGender, parseMiiData } from './MiiData.js';
 import { deleteModel, saveModel } from './MiiStore.js';
 import { studioVideoSettings, VideoRecorder } from '../Studio.js';
+import { Director } from './Director.js';
 import { ALT_RENDERER_URL, animationDisplayName, animationSortKey, BodyModel, DEFAULT_LIGHT, DEFAULT_RENDERER_URL, EXPRESSIONS, IMAGE_FACE_PREFIX, LightSettings, MiiActor, MiiActorState, MiiLayer } from './MiiLayer.js';
 
 const MII_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="20" fill="white"><circle cx="12" cy="7" r="5"/><path d="M4 23c0-5 3.6-8.5 8-8.5s8 3.5 8 8.5z"/></svg>`;
@@ -227,6 +228,8 @@ export class MiiPanel extends Panel {
         this.contents.append(root);
         // Keep keyboard input inside the panel instead of moving the camera.
         root.addEventListener('keydown', (e) => e.stopPropagation());
+        // For scripts and automation: window.miiDirector.make(script, audioFiles).
+        (window as unknown as { miiDirector: Director }).miiDirector = this.director;
     }
 
     public setViewer(viewer: Viewer): void {
@@ -1002,8 +1005,14 @@ export class MiiPanel extends Panel {
 
         out.push(section('Séquence'));
         out.push(el('div', { textContent: 'Changements d\'animation ou d\'émotion pendant le plan (en secondes depuis le début).' }));
+        const longSequence = s.steps.length > 40 && !this.showLongSequence;
+        if (longSequence)
+            out.push(el('div', { className: 'MiiStudioInline' }, [
+                el('span', { textContent: `${s.steps.length} changements (écrits par le réalisateur).` }),
+                button('Tout afficher', () => { this.showLongSequence = true; this.rebuild(); }),
+            ]));
         s.steps.forEach((st, i) => {
-            if (i === 0)
+            if (i === 0 || longSequence)
                 return;
             const t = numberInput(st.time, 0.1, (v) => { st.time = Math.max(0, v); s.steps.sort((a, b) => a.time - b.time); this.changed(); this.rebuild(); });
             out.push(el('div', { className: 'MiiStudioInline' }, [
@@ -1027,7 +1036,7 @@ export class MiiPanel extends Panel {
 
     private buildGlobal(): HTMLElement[] {
         const layer = this.layer!;
-        const out: HTMLElement[] = [section('Lecture')];
+        const out: HTMLElement[] = [...this.buildDirector(), section('Lecture')];
         const playBtn = button(layer.playing ? 'Pause' : 'Lecture', () => { layer.playing = !layer.playing; this.rebuild(); });
         out.push(el('div', { className: 'MiiStudioInline' }, [
             button('⟲ Rejouer depuis 0', () => layer.resetClock()),
@@ -1189,6 +1198,83 @@ export class MiiPanel extends Panel {
             this.rebuild();
             this.updateFrameGuide();
         }
+    }
+
+    private showLongSequence = false;
+    public director = new Director({
+        getLayer: () => this.layer,
+        getViewer: () => this.viewer,
+        findLibraryEntry: (name) => {
+            const n = (x: string) => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+            return this.library.find((e) => e.name === name) ?? this.library.find((e) => n(e.name) === n(name));
+        },
+        libraryNames: () => this.library.filter((e) => e.model !== undefined && !e.object).map((e) => e.name),
+        addActorState: async (state) => {
+            const actor = await this.layer!.addActor(state);
+            this.selected = actor;
+            return actor;
+        },
+        sceneChanged: () => { this.changed(); this.rebuild(); },
+        setMessage: (m) => this.setMessage(m),
+        supersample: () => this.settings.video.supersample,
+    });
+    private directorScript = el('textarea', { placeholder: '# titre: Le kart volé\n# map: auto\n# ambiance: course, soleil\nPAUL (colère, montre du doigt): Qui a pris mon kart ?!\nLUC (innocent): Pas moi… je crois.' });
+    private directorAudio = el('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.m4a,.ogg', multiple: true });
+    private directorSpotTags = el('input', { type: 'text', placeholder: 'mots-clés : plage, soleil, course…' });
+
+    private async runDirector(what: 'prepare' | 'preview' | 'record' | 'make'): Promise<void> {
+        const d = this.director;
+        if (d.busy)
+            return;
+        d.busy = true;
+        this.rebuild();
+        try {
+            if (what === 'prepare' || what === 'make' || d.lastPlan === null)
+                await d.prepare(this.directorScript.value, Array.from(this.directorAudio.files ?? []));
+            if (what === 'preview')
+                await d.preview();
+            if (what === 'record' || what === 'make')
+                await d.record();
+        } catch (e) {
+            this.setMessage(`Réalisateur : ${e instanceof Error ? e.message : e}`);
+        } finally {
+            d.busy = false;
+            this.rebuild();
+        }
+    }
+
+    private buildDirector(): HTMLElement[] {
+        const d = this.director;
+        const out: HTMLElement[] = [section('🎬 Réalisateur (script → vidéo)')];
+        out.push(el('div', { className: 'MiiStudioHint', textContent: 'Une réplique par ligne : NOM (émotion, pose) : texte. Les NOM sont ceux de « Mes Mii et objets ». Voix : un fichier par réplique (dans l\'ordre de leur nom) ou un seul pour tout le dialogue.' }));
+        this.directorScript.style.height = '110px';
+        out.push(this.directorScript);
+        out.push(row('Voix', this.directorAudio));
+        if (d.busy) {
+            out.push(el('div', { className: 'MiiStudioInline' }, [button('■ Arrêter', () => d.stop())]));
+        } else {
+            out.push(el('div', { className: 'MiiStudioInline' }, [
+                button('🎬 Faire la vidéo', () => this.runDirector('make'), 'Prépare la scène puis tourne et télécharge la vidéo, avec voix et sous-titres.'),
+                button('Préparer la scène', () => this.runDirector('prepare')),
+                ...(d.lastPlan !== null ? [
+                    button('▶ Aperçu', () => this.runDirector('preview')),
+                    button('⏺ Tourner', () => this.runDirector('record')),
+                ] : []),
+            ]));
+        }
+        out.push(row('Point de vue', el('div', { className: 'MiiStudioInline' }, [
+            this.directorSpotTags,
+            button('📌 Garder', () => {
+                try {
+                    const tags = this.directorSpotTags.value.split(/[,;]/).map((x) => x.trim()).filter((x) => x !== '');
+                    const spot = d.saveCurrentSpot(tags[0] ?? '', tags);
+                    this.setMessage(`Point de vue gardé pour le réalisateur : ${spot.title} (${d.getSpots().length} au catalogue).`);
+                } catch (e) {
+                    this.setMessage(`${e instanceof Error ? e.message : e}`);
+                }
+            }, 'Le réalisateur pourra filmer ici : la vue actuelle et la taille du premier Mii sont gardées.'),
+        ])));
+        return out;
     }
 
     private rebuild(): void {

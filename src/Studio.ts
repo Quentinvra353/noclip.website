@@ -3910,6 +3910,18 @@ export interface VideoRecordingOptions {
     durationMs?: number;
     filenamePrefix?: string;
     onProgress?: (fraction: number) => void;
+    // Sound track muxed into the video, from time 0.
+    audio?: AudioBuffer;
+    // Draws on top of each frame (subtitles…), at the output size.
+    drawOverlay?: (ctx: CanvasRenderingContext2D, width: number, height: number, timeMs: number) => void;
+    // Leave false to keep the file in `result` instead of downloading it.
+    download?: boolean;
+}
+
+// Anything that moves the camera over time while recording.
+export interface RecordingCameraController {
+    durationMs: number;
+    setElapsedTime(timeMs: number): void;
 }
 
 // Shared with the Mii panel, so the Studio's own recording uses the same output size.
@@ -3922,14 +3934,15 @@ export class VideoRecorder {
     private static mp4Codecs = ['avc1.640033', 'avc1.64002A'];
 
     public aborted = false;
+    public result: { buffer: ArrayBuffer, filename: string, mimeType: string } | null = null;
     private compositeCanvas: HTMLCanvasElement | null = null;
 
-    constructor(private viewer: Viewer.Viewer, private cameraController: CameraAnimationManager | null, private options: VideoRecordingOptions = {}) {
+    constructor(private viewer: Viewer.Viewer, private cameraController: RecordingCameraController | null, private options: VideoRecordingOptions = {}) {
     }
 
-    private getFrameSource(w: number, h: number): HTMLCanvasElement {
+    private getFrameSource(w: number, h: number, timeMs: number): HTMLCanvasElement {
         const overlays = this.viewer.overlays;
-        if (overlays.length === 0 && this.viewer.canvas.width === w && this.viewer.canvas.height === h)
+        if (overlays.length === 0 && this.options.drawOverlay === undefined && this.viewer.canvas.width === w && this.viewer.canvas.height === h)
             return this.viewer.canvas;
 
         if (this.compositeCanvas === null)
@@ -3945,6 +3958,11 @@ export class VideoRecorder {
         ctx.drawImage(this.viewer.canvas, 0, 0, w, h);
         for (let i = 0; i < overlays.length; i++)
             ctx.drawImage(overlays[i].canvas, 0, 0, w, h);
+        if (this.options.drawOverlay !== undefined) {
+            ctx.save();
+            this.options.drawOverlay(ctx, w, h, timeMs);
+            ctx.restore();
+        }
         return this.compositeCanvas;
     }
 
@@ -3984,19 +4002,33 @@ export class VideoRecorder {
             }
         }
         const useMp4 = mp4Codec !== null;
+        const audio = this.options.audio ?? null;
+        const audioCodec = audio !== null ? await VideoRecorder.pickAudioCodec(audio, useMp4) : null;
         let finalize: () => ArrayBuffer;
         let addChunk: (chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata) => void;
+        let addAudioChunk: (chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadata) => void = () => {};
         if (useMp4) {
             const target = new Mp4ArrayBufferTarget();
-            const muxer = new Mp4Muxer({ target, video: { codec: 'avc', width, height }, fastStart: 'in-memory' });
+            const muxer = new Mp4Muxer({
+                target, video: { codec: 'avc', width, height }, fastStart: 'in-memory',
+                audio: audioCodec !== null ? { codec: audioCodec.mux as 'aac' | 'opus', numberOfChannels: audio!.numberOfChannels, sampleRate: audio!.sampleRate } : undefined,
+            });
             addChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+            addAudioChunk = (chunk, meta) => muxer.addAudioChunk(chunk, meta);
             finalize = () => { muxer.finalize(); return target.buffer; };
         } else {
             const target = new ArrayBufferTarget();
-            const muxer = new Muxer({ target, video: { codec: 'V_VP9', width, height } });
+            const muxer = new Muxer({
+                target, video: { codec: 'V_VP9', width, height },
+                audio: audioCodec !== null ? { codec: 'A_OPUS', numberOfChannels: audio!.numberOfChannels, sampleRate: audio!.sampleRate } : undefined,
+            });
             addChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+            addAudioChunk = (chunk, meta) => muxer.addAudioChunk(chunk, meta);
             finalize = () => { muxer.finalize(); return target.buffer; };
         }
+
+        if (audio !== null && audioCodec !== null)
+            await this.encodeAudio(audio, audioCodec.codec, addAudioChunk);
 
         const encoder = new VideoEncoder({
             output: (chunk, meta) => addChunk(chunk, meta),
@@ -4030,7 +4062,7 @@ export class VideoRecorder {
             this.viewer.update(updateInfo);
             updateInfo.time += mspf;
 
-            const videoFrame = new VideoFrame(this.getFrameSource(width, height), { timestamp });
+            const videoFrame = new VideoFrame(this.getFrameSource(width, height, timeInMilliseconds), { timestamp, duration: mspf * 1000 });
             timestamp += mspf * 1000; // microseconds
 
             // Force a keyframe every two seconds
@@ -4058,7 +4090,43 @@ export class VideoRecorder {
         const sceneDescName = GlobalSaveManager.getCurrentSceneDescId()?.replace('/', '_');
         const ext = useMp4 ? 'mp4' : 'webm';
         const filename = `${this.options.filenamePrefix ?? 'Studio'}_${sceneDescName}_${width}x${height}.${ext}`;
-        downloadBuffer(filename, buffer, useMp4 ? 'video/mp4' : 'video/webm');
+        const mimeType = useMp4 ? 'video/mp4' : 'video/webm';
+        this.result = { buffer, filename, mimeType };
+        if (this.options.download ?? true)
+            downloadBuffer(filename, buffer, mimeType);
+    }
+
+    // AAC plays everywhere; Opus is the fallback where the browser can't encode AAC.
+    private static async pickAudioCodec(audio: AudioBuffer, mp4: boolean): Promise<{ codec: string, mux: string } | null> {
+        if (typeof AudioEncoder === 'undefined')
+            return null;
+        const candidates = mp4 ? [{ codec: 'mp4a.40.2', mux: 'aac' }, { codec: 'opus', mux: 'opus' }] : [{ codec: 'opus', mux: 'opus' }];
+        for (const c of candidates) {
+            const support = await AudioEncoder.isConfigSupported({ codec: c.codec, sampleRate: audio.sampleRate, numberOfChannels: audio.numberOfChannels, bitrate: 192000 });
+            if (support.supported)
+                return c;
+        }
+        return null;
+    }
+
+    private async encodeAudio(audio: AudioBuffer, codec: string, addChunk: (chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadata) => void): Promise<void> {
+        const encoder = new AudioEncoder({ output: (chunk, meta) => addChunk(chunk, meta), error: (e) => console.error(e) });
+        const { sampleRate, numberOfChannels, length } = audio;
+        encoder.configure({ codec, sampleRate, numberOfChannels, bitrate: 192000 });
+        const block = 4096;
+        for (let start = 0; start < length; start += block) {
+            const frames = Math.min(block, length - start);
+            const data = new Float32Array(frames * numberOfChannels);
+            for (let c = 0; c < numberOfChannels; c++)
+                data.set(audio.getChannelData(c).subarray(start, start + frames), c * frames);
+            const audioData = new AudioData({ format: 'f32-planar', sampleRate, numberOfChannels, numberOfFrames: frames, timestamp: Math.round(start / sampleRate * 1e6), data });
+            encoder.encode(audioData);
+            audioData.close();
+            while (encoder.encodeQueueSize > 8)
+                await this.waitPromise(4);
+        }
+        await encoder.flush();
+        encoder.close();
     }
 
     private waitPromise(ms: number): Promise<void> {
